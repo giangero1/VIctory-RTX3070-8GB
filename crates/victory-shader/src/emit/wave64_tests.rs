@@ -1170,6 +1170,7 @@ fn an_allocation_in_units_of_a_size_is_the_idiom() {
     };
     assert_eq!(idiom(&program(5)), Ok(()));
     assert!(idiom(&program(2)).is_err(), "the count as the base");
+}
 /// A wave64 program of 128 threads (two console waves) that leaves early when no lane of its
 /// wave is below s0, as the console's compiler does when the end of the program is too far for
 /// a branch: `s_cbranch_execnz` over a far jump to the end. `extra` are words that go into the
