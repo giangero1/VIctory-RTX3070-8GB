@@ -7,7 +7,11 @@ param(
 )
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$victory = Join-Path $repoRoot "target\release\victory.exe"
+if ($env:CARGO_TARGET_DIR) {
+    $victory = Join-Path $env:CARGO_TARGET_DIR "release\victory.exe"
+} else {
+    $victory = Join-Path $repoRoot "target\release\victory.exe"
+}
 
 if (-not (Test-Path $victory)) {
     Write-Error "Release binary not found at $victory. Build it first with: cargo build --release --bin victory"
