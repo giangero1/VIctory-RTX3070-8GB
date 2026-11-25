@@ -136,8 +136,17 @@ fn fallback(keys: &[KeyState]) -> PadState {
     });
     if let Some(t0) = start {
         let ms = t0.elapsed().as_millis();
-        if ms < 110_000 && (ms % 3_500) < 150 {
-            buttons |= A;
+        if ms < 48_000 {
+            if (ms % 3_500) < 150 {
+                buttons |= A;
+            }
+        } else if ms < 115_000 {
+            let phase = (ms - 48_000) % 4_000;
+            if phase < 180 || (phase >= 580 && phase < 760) {
+                buttons |= DOWN;
+            } else if phase >= 1_160 && phase < 1_340 {
+                buttons |= A;
+            }
         }
     }
     PadState {
