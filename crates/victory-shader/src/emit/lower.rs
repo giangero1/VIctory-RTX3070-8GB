@@ -77,6 +77,8 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    #[cfg(all(test, windows))]
+    pub lds_dwords: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -285,6 +287,8 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    tiled_ticket: Option<u32>,
+    ticket_flat: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -1526,6 +1530,52 @@ fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Addre
     if fixed_below { lowest } else { lowest.max(code_end & !3) }
 }
 
+/// Make the console flat ID before the program or any dispatch guard can leave lanes inactive.
+/// Each full wave takes a disjoint run of IDs, even if the host tiles its threads across rows.
+/// The one partial wave uses the final run regardless of when it arrives at the counter.
+pub(super) fn wave_ticket_prologue(s: &mut Shader, slot: u32, wave: u32) -> V {
+    let (entry, i32t) = (s.entry, s.t.i32);
+    let init = s.m.new_block();
+    let meet = s.m.new_block();
+    let take = s.m.new_block();
+    let joined = s.m.new_block();
+    let lds = s.lds();
+    let index = s.m.i32(slot);
+    let ptr = s.m.element(entry, lds, index);
+    let flat = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let zero = s.m.i32(0);
+    let init_counter = s.m.cmp(entry, pred::EQ, flat, zero);
+    s.m.terminate(entry, Term::CondBr(init_counter, init, meet));
+    s.m.store(init, ptr, zero);
+    s.m.terminate(init, Term::Br(meet));
+
+    let sync = s.m.i32(1 | 8);
+    s.op(meet, "barrier", Attr::NoDuplicate, s.t.void, 80, &[sync]);
+    let first = s.op(meet, "waveIsFirstLane", Attr::NoUnwind, s.t.i1, 110, &[]);
+    let threads = s.threads.expect("compute").iter().product::<u32>();
+    let width = s.m.i32(wave);
+    let takes = if threads.is_multiple_of(wave) {
+        first
+    } else {
+        let on = s.m.bool(true);
+        let live = s.op(meet, "waveAllOp", Attr::NoUnwind, i32t, 135, &[on]);
+        let full = s.m.cmp(meet, pred::EQ, live, width);
+        s.m.bin(meet, Bin::And, first, full)
+    };
+    s.m.terminate(meet, Term::CondBr(takes, take, joined));
+    let old = s.m.atomic(take, Rmw::Add, ptr, width);
+    s.m.terminate(take, Term::Br(joined));
+
+    let last = s.m.i32(threads - threads % wave);
+    let ticket = s.m.phi(joined, i32t);
+    s.m.set_phi(ticket, vec![(last, meet), (old, take)]);
+    let base = s.op(joined, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[ticket]);
+    let lane = s.op(joined, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+    s.flags |= flags::WAVE_OPS;
+    s.entry = joined;
+    s.m.bin(joined, Bin::Add, base, lane)
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
@@ -1559,6 +1609,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut tiled_ticket = None;
         let paired = PAIRED.get() && x.native.wave64 && host_max_wave() == 32;
         if let StageIo::Cs(cs) = x.native.io
             && paired
@@ -1716,6 +1767,12 @@ impl<'a> Lower<'a> {
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            } else if wave == 32 && console_lanes && group > 32
+                && (cs.threads[1] != 1 || cs.threads[2] != 1)
+                && s.lds_dwords < 8192
+            {
+                tiled_ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
@@ -1885,6 +1942,8 @@ impl<'a> Lower<'a> {
             partner_live: None,
             halves,
             wave_base: None,
+            tiled_ticket,
+            ticket_flat: None,
             flat: None,
             sums64: HashMap::new(),
             no_barrier,
@@ -2640,6 +2699,13 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        if let Some(slot) = self.tiled_ticket
+            && (thread_limits()
+                || self.x.io.inputs.iter().any(|(_, input)| matches!(input, Input::ThreadIdInGroup(_))))
+        {
+            self.ticket_flat = Some(wave_ticket_prologue(&mut self.s, slot, 32));
+            self.cur = self.s.entry;
+        }
         let p = self.x.p;
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -2809,6 +2875,8 @@ impl<'a> Lower<'a> {
             barrier_modes: self.s.m.barrier_modes(),
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(all(test, windows))]
+            lds_dwords: self.s.lds_dwords,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -4307,6 +4375,9 @@ impl<'a> Lower<'a> {
     /// the paired form, of the lane being lowered: its console wave's first thread, plus the
     /// host lane, plus 32 for the upper lane.
     fn console_thread(&mut self) -> V {
+        if let Some(flat) = self.ticket_flat {
+            return flat;
+        }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if self.twin.is_some() {
@@ -4784,7 +4855,7 @@ impl<'a> Lower<'a> {
         };
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if self.halves.is_some() || self.twin.is_some() {
+        if self.halves.is_some() || self.twin.is_some() || self.ticket_flat.is_some() {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
