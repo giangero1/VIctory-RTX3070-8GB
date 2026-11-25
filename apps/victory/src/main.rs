@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 // D3D12 Agility SDK exports so Windows 10 (10.0.19045) loads D3D12Core.dll
 // from .\D3D12\ next to victory.exe instead of the older System32 runtime.
+#[used]
 #[unsafe(no_mangle)]
 pub static D3D12SDKVersion: u32 = 614;
 
@@ -21,6 +22,7 @@ pub struct SyncPtr(*const u8);
 // SAFETY: Points to a static NUL-terminated string literal.
 unsafe impl Sync for SyncPtr {}
 
+#[used]
 #[unsafe(no_mangle)]
 pub static D3D12SDKPath: SyncPtr = SyncPtr(c".\\D3D12\\".as_ptr().cast());
 
