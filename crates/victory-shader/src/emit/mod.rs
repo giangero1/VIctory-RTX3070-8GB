@@ -86,6 +86,8 @@
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
+mod cube_lod_tests;
+#[cfg(all(test, windows))]
 mod descriptor_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
@@ -124,7 +126,7 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, RAY_PROBE_DWORDS, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_ADDRESSES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT,
     SLOT_STRIDES_DWORDS, USER_DATA_SPACE, USER_MEMORY_BASE, USER_THREAD_LIMIT, USER_VIEW_ADDRESS,
-    USER_VIEW_BIAS, set_view_heap_limit, view_heap_limit,
+    USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
