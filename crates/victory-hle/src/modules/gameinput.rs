@@ -140,11 +140,27 @@ fn fallback(keys: &[KeyState]) -> PadState {
             if (ms % 3_500) < 150 {
                 buttons |= A;
             }
-        } else if ms < 115_000 {
+        } else if ms < 60_000 {
             let phase = (ms - 48_000) % 4_000;
             if phase < 180 || (phase >= 580 && phase < 760) {
                 buttons |= DOWN;
             } else if phase >= 1_160 && phase < 1_340 {
+                buttons |= A;
+            }
+        } else if ms < 75_000 {
+            let phase = (ms - 60_000) % 5_000;
+            if phase < 180 || (phase >= 500 && phase < 680) {
+                buttons |= UP;
+            } else if (phase >= 1_000 && phase < 1_180)
+                || (phase >= 2_000 && phase < 2_180)
+                || (phase >= 3_000 && phase < 3_180)
+            {
+                buttons |= A;
+            } else if (phase >= 1_500 && phase < 1_680) || (phase >= 2_500 && phase < 2_680) {
+                buttons |= DOWN;
+            }
+        } else if ms < 140_000 {
+            if (ms % 3_500) < 150 {
                 buttons |= A;
             }
         }
