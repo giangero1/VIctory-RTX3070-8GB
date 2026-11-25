@@ -197,7 +197,7 @@ pub(crate) struct Detached {
 impl Detached {
     /// A closed list of ours, to run among a title's.
     pub(crate) fn ours(host: crate::host::HostList) -> Self {
-        Detached { host, _uploads: Vec::new(), _state: Default::default() }
+        Detached { host, _uploads: Uploads::default(), _state: Default::default() }
     }
 
     pub(crate) fn host(&self) -> &crate::host::HostList {
@@ -894,8 +894,6 @@ extern "system" fn copy_buffer_region(
             && list.shaders_wrote(from as usize, len as usize)
             && list.copy_on_card(to as u64, from as u64, len)
         {
-            #[cfg(feature = "diagnostics")]
-            crate::bvhtrace::line(|| format!("G {:#x}+{len:#x} from {:#x}", to as usize, from as usize));
             return;
         }
         list.defer_copy(to, from, len as usize);

@@ -1586,11 +1586,6 @@ extern "system" fn copy_page_mappings(
         // SAFETY: each batch holds `count` ranges.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
         let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
-        #[cfg(feature = "diagnostics")]
-        crate::bvhtrace::line(|| {
-            let kinds: Vec<String> = ranges.iter().map(|r| format!("{}:{:#x}+{}", r.kind, r.start, r.count)).collect();
-            format!("P {:#x}+{len:#x} pool {pool:#x} ranges {} [{}]", b.destination, ranges.len(), kinds.join(" "))
-        });
         crate::host::land_before_remap(b.destination, len);
     }
     let mut ok = true;

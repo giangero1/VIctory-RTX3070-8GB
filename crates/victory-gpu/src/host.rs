@@ -3580,8 +3580,6 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
     if !pending {
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    crate::bvhtrace::line(|| format!("L {address:#x}+{len:#x} flights land before the pages change"));
     if relay() {
         // Only until the flights that may write there have landed (the
         // landing thread recomputes `written` from those still in the air).

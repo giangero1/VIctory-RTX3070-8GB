@@ -163,15 +163,6 @@ impl Memory {
             None if self.copies.len() < COPIES as usize => {
                 self.copies.push(shadow.clone());
                 let n = self.copies.len() - 1;
-                #[cfg(feature = "diagnostics")]
-                crate::bvhtrace::line(|| {
-                    let (first, len) = shadow.span();
-                    format!(
-                        "N {} {first:#x}+{len:#x} window={} at {address:#x} why={why}",
-                        n + 1,
-                        shadow.is_window()
-                    )
-                });
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
@@ -272,15 +263,6 @@ impl Memory {
                     "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
                 );
             }
-        }
-        #[cfg(feature = "diagnostics")]
-        if !pages.is_empty() {
-            crate::bvhtrace::line(|| {
-                let mut sorted = pages.clone();
-                sorted.sort_unstable();
-                let list: Vec<String> = sorted.iter().map(|&p| format!("{:#x}", u64::from(p) * PAGE)).collect();
-                format!("F {} {}", sorted.len(), list.join(" "))
-            });
         }
         for page in pages {
             self.map(u64::from(page) * PAGE, "fault");
