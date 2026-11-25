@@ -158,31 +158,37 @@ impl<'a> Lower<'a> {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
             }
-            if let Some((used, uav, props, image)) =
-                self.unused_descriptor_kind(inst, site, code, count)
-            {
-                (0, used, uav, props, image, true)
-            } else if count <= 4
-                && let Some((lo, hi)) = self.view_address(site)
-            {
-                // A buffer view the code only takes the address of, to walk
-                // the memory behind it (a ray-tracing structure): the address
-                // from the host, the other dwords have no value.
-                for k in 0..count {
-                    let reg = Reg::S(code + k as u8);
-                    match k {
-                        0 => self.write(inst, reg, lo, None),
-                        1 => self.write(inst, reg, hi, None),
-                        _ => {
-                            if let Some(v) = inst.write(reg) {
-                                self.vals.insert(v, Val::Missing(OTHER));
-                                self.stale.insert(v);
+                if let Some((used, uav, props, image)) =
+                    self.unused_descriptor_kind(inst, site, code, count)
+                {
+                    (0, used, uav, props, image, true)
+                } else {
+                    let address = if count > 4 {
+                        None
+                    } else if let Some(a) = self.view_address(site) {
+                        Some(a)
+                    } else {
+                        self.slot_address(site)?
+                    };
+                    if let Some((lo, hi)) = address {
+                        // A buffer view the code only takes the address of, to walk
+                        // the memory behind it (a ray-tracing structure): the address
+                        // from the host, the other dwords have no value.
+                        for k in 0..count {
+                            let reg = Reg::S(code + k as u8);
+                            match k {
+                                0 => self.write(inst, reg, lo, None),
+                                1 => self.write(inst, reg, hi, None),
+                                _ => {
+                                    if let Some(v) = inst.write(reg) {
+                                        self.vals.insert(v, Val::Missing(OTHER));
+                                        self.stale.insert(v);
+                                    }
+                                }
                             }
                         }
+                        return Ok(());
                     }
-                }
-                return Ok(());
-            } else {
                 if std::env::var_os("VICTORY_DESC_WHY").is_some() {
                     eprintln!(
                         "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
