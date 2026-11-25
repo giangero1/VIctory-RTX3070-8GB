@@ -123,11 +123,25 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let mut buttons = FALLBACK_BUTTONS
+        .iter()
+        .filter(|(vk, _)| on(*vk) != 0.0)
+        .fold(0, |all, (_, bit)| all | bit);
+    // Opt-in benchmark helper: pulse Xbox `A` (0x4) for 150 ms every 4s during the
+    // first 45s so headless/unfocused runs advance past the Start Menu.
+    static AUTO_A: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+    let start = AUTO_A.get_or_init(|| {
+        (std::env::var("VICTORY_BENCH_AUTO_A").as_deref() == Ok("1"))
+            .then(std::time::Instant::now)
+    });
+    if let Some(t0) = start {
+        let ms = t0.elapsed().as_millis();
+        if ms < 45_000 && (ms % 4_000) < 150 {
+            buttons |= A;
+        }
+    }
     PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
+        buttons,
         left_trigger: on(b'Z'),
         right_trigger: on(b'C'),
         left_x: on(b'D') - on(b'A'),
