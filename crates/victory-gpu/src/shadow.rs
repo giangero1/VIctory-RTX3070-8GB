@@ -404,7 +404,7 @@ pub(crate) fn card_masked(sent_as: u64) -> Vec<(Arc<Shadow>, Arc<MaskBlocks>)> {
     let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     for weak in carded.iter() {
-        let Some(shadow) = weak.upgrade() else {
+        let Some(shadow) = weak.1.upgrade() else {
             continue;
         };
         let Some(card) = &shadow.card else {
@@ -5406,6 +5406,7 @@ mod card_merge_tests {
                 before: Mutex::new(None),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                queued: std::sync::atomic::AtomicBool::new(false),
                 masked: Mutex::new(super::Masked {
                     pending: bits(&[(waiting, waiting + 1)]),
                     sent: vec![
