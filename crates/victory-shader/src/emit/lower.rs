@@ -1071,6 +1071,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
 fn sets_pops_packer(i: &Inst) -> bool {
     matches!(i.name(), "s_setreg_b32" | "s_setreg_imm32_b32")
         && matches!(i.fields, Fields::Sop { imm: Some(imm), .. } if imm & 0x3F == 25)
+}
 /// The title's barrier retains its memory fences even when group sync
 /// would wait for a host wave that never visits it. Explicit overrides
 /// keep their old meanings; automatic mode is a targeted compatibility
