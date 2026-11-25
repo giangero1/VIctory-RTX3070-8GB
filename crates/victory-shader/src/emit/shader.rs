@@ -101,6 +101,8 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// count are not launched (their lanes are outside EXEC from the start,
 /// and a wave with none is not launched at all).
 pub const USER_THREAD_LIMIT: u32 = 0x105;
+/// First group in X for the second execution of a wide indirect dispatch.
+pub const USER_GROUP_BASE: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
