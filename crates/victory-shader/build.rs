@@ -32,6 +32,16 @@ fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=VICTORY_TEST_AGILITY");
+    let agility = std::env::var_os("VICTORY_TEST_AGILITY").is_some_and(|value| value == "1")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    println!("cargo:rustc-check-cfg=cfg(test_agility_sdk)");
+    if agility {
+        println!("cargo:rustc-cfg=test_agility_sdk");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
+    }
+
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");

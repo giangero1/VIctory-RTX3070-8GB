@@ -13,6 +13,24 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+// Unit tests can use the same local Agility runtime as the application.
+#[cfg(all(test, test_agility_sdk))]
+mod agility_exports {
+    #[used]
+    #[unsafe(no_mangle)]
+    static D3D12SDKVersion: u32 = 614;
+
+    #[repr(transparent)]
+    struct SdkPath(*const u8);
+
+    // SAFETY: the pointer is to a static NUL-terminated string.
+    unsafe impl Sync for SdkPath {}
+
+    #[used]
+    #[unsafe(no_mangle)]
+    static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
+}
+
 pub struct Host {
     pub device: ID3D12Device,
 }
