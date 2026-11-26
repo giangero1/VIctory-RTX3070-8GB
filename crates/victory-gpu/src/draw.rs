@@ -1117,6 +1117,14 @@ impl State {
             // (no counts: every thread of every group runs)
             return self.limits.map_or(u32::MAX, |l| l[dword.min(2) as usize]);
         }
+        use victory_shader::emit::{USER_BUILDER_ROOT_HIGH, USER_BUILDER_ROOT_LOW};
+        if matches!(kind, USER_BUILDER_ROOT_LOW | USER_BUILDER_ROOT_HIGH) {
+            return match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) if kind == USER_BUILDER_ROOT_LOW => address as u32,
+                Some(&Root::View(address)) => (address >> 32) as u32,
+                _ => 0,
+            };
+        }
         if kind == victory_shader::emit::USER_GROUP_BASE {
             return 0;
         }

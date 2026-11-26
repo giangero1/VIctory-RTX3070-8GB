@@ -1495,3 +1495,45 @@ fn an_automatic_barrier_inside_a_lane_branch_runs_on_narrow_hardware() {
     }
     eprintln!("ran automatic divergent barriers on hardware (max wave {}): 1, 10, 32, 33 and 64 active lanes", waves.WaveLaneCountMax);
 }
+
+
+/// A thread-count dispatch with a partial group along one or two axes.
+#[test]
+fn thread_count_dispatches_run_only_launched_threads() {
+    let _serial = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else { return };
+    for (shape, groups, cases) in [
+        ([64, 1, 1], [2, 1, 1], [(77, 1), (127, 1), (128, 1)]),
+        ([16, 4, 1], [2, 2, 1], [(17, 5), (23, 7), (32, 8)]),
+    ] {
+        let mut native = native(&[
+            0x7e02_0280, // v_mov_b32 v1, 0 (counter byte offset)
+            0x7e04_0281, // v_mov_b32 v2, 1
+            0xe0c8_1000, 0x8002_0201, // buffer_atomic_add v2, v1, s[8:11], 0 offen
+        ]);
+        let StageIo::Cs(io) = &mut native.io else { unreachable!() };
+        io.threads = shape;
+        io.rsrc2 |= 1 << 11;
+        let ir = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let mut shader = lower::with_thread_limits(|| lowered_on(&native, &ir, &HashSet::new(), 64)).unwrap();
+        if let Ok(mut checker) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            checker.validate(&mut shader.dxil).unwrap();
+        }
+        let (root, pipeline) = host.compute_pipeline(&shader).unwrap();
+        for (x, y) in cases {
+            let mut constants = vec![0; shader.user_data_dwords() as usize];
+            for word in &shader.user_data {
+                if word.root == RootType::Other(super::USER_THREAD_LIMIT) {
+                    constants[word.index as usize] = [x, y, 1][word.dword as usize];
+                }
+            }
+            let output = host.dispatch(&root, &pipeline, &Dispatch {
+                roots: vec![(0, Root::Constants(constants))],
+                views: &[View::RawUav(1)],
+                samplers: &[],
+                groups,
+            }).unwrap();
+            assert_eq!(output[0][0], x * y, "group shape {shape:?}, count {x}x{y}");
+        }
+    }
+}

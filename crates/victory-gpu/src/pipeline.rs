@@ -283,7 +283,10 @@ fn translate(container: &[u8], thread_limited: bool) -> Result<Translated, Strin
         crate::shader_cache::host_shader(container)?
     };
     let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address)
+        || stores && host.user_data.iter().any(|word| {
+            word.root == victory_shader::RootType::Other(victory_shader::emit::USER_BUILDER_ROOT_LOW)
+        });
     let used = programs
         .into_iter()
         .find(|p| {

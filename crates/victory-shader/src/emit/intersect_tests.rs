@@ -647,6 +647,29 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn unmapped_node_pages_do_not_look_like_zero_valued_children() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else { return };
+    let mapped_base = 0x40_0000;
+    let structure = 0x20_0000u64;
+    let _memory = Memory::at(mapped_base);
+    let descriptor = Descriptor::Numbers((structure >> 8) as u32, bvh::BOX_SORT);
+    let (shader, _) = build(false, descriptor).unwrap();
+    let (root, pipeline) = host.compute_pipeline(&shader).unwrap();
+    let (scene, _) = scene();
+    let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
+    let data = buffer(&scene, &[Some((0, 5, ray)), Some((0, 4, ray)), Some((0, 0, ray))], 0);
+    let out = host.dispatch(&root, &pipeline, &Dispatch {
+        roots: vec![(0, Root::Constants(vec![0; 5]))],
+        views: &[View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(4 * THREADS)],
+        samplers: &[],
+        groups: [1, 1, 1],
+    }).unwrap();
+    assert_eq!(out[0][..8], [bvh::NONE; 8]);
+    assert_eq!(out[0][8..12], bvh::MISS.map(f32::to_bits));
+}
+
+#[test]
 fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     for wide in [true, false] {
         let native = native(&program(wide, WHOLE));

@@ -6723,8 +6723,18 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
-            let h = self.handle(site, src, false, (11, 0))?;
-            if Self::wide_loads() {
+            let root = self.builder_root_memory(src, addr, None);
+            let size = root.is_some() && count == 1 && *offset == 4
+                && matches!(soffset, Operand::Scalar { code: NULL, .. })
+                && matches!(src, Source::Built { address, .. } if address.dynamic.is_none());
+            let h = match root {
+                Some((handle, byte)) => {
+                    addr = byte;
+                    handle
+                }
+                None => self.handle(site, src, false, (11, 0))?,
+            };
+            if Self::wide_loads() && !size {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -6744,7 +6754,13 @@ impl<'a> Lower<'a> {
                     &[h, a, u, mask, al],
                 );
                 let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+                let mut x = self.as_int(x);
+                if size {
+                    let max = self.s.m.i32(1 << 20);
+                    let zero = self.s.m.i32(0);
+                    let sane = self.s.m.cmp(c, pred::IULT, x, max);
+                    x = self.s.m.select(c, sane, x, zero);
+                }
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -7232,6 +7248,48 @@ impl<'a> Lower<'a> {
                     && u.table_offset_dwords <= dword
             })
             .max_by_key(|u| u.table_offset_dwords)
+    }
+
+    /// The builder's root descriptors point into title memory. Resolve the
+    /// effective address through the page directory so a missing page reads
+    /// zero and a bad offset cannot address unrelated allocations.
+    fn builder_root_memory(&mut self, src: &Source, offset: V, guard: Option<V>) -> Option<(V, V)> {
+        use super::shader::{USER_BUILDER_ROOT_HIGH, USER_BUILDER_ROOT_LOW};
+        if self.x.native.stage != HwStage::Cs
+            || !crate::spill::is_spilled(self.x.native)
+            || !super::builder_bounds()
+        {
+            return None;
+        }
+        let Source::Built { address, .. } = src else { return None };
+        let root = *self.x.native.layout.get(address.param)?;
+        if root.root != RootType::Descriptor
+            || !self.used_kind(src).is_some_and(|used| matches!(used.kind, ResourceType::Srv | ResourceType::Uav))
+        {
+            return None;
+        }
+        // The host's view bias affects host buffer offsets only.
+        let c = self.cur;
+        let offset = match self.root_bias(address.param) {
+            Some(bias) => self.s.m.bin(c, Bin::Sub, offset, bias),
+            None => offset,
+        };
+        let lo = self.host_word(RootType::Other(USER_BUILDER_ROOT_LOW), root.slot, 0);
+        let hi = self.host_word(RootType::Other(USER_BUILDER_ROOT_HIGH), root.slot, 0);
+        let sum = self.s.m.bin(c, Bin::Add, lo, offset);
+        let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
+        let carry = self.s.m.cast(c, Cast::ZExt, carry, self.s.t.i32);
+        let shift = self.s.m.i32(31);
+        let sign = self.s.m.bin(c, Bin::AShr, offset, shift);
+        let hi = self.s.m.bin(c, Bin::Add, hi, carry);
+        let hi = self.s.m.bin(c, Bin::Add, hi, sign);
+        let (below, span, zero) = (self.s.m.i32(16 << 20), self.s.m.i32(80 << 20), self.s.m.i32(0));
+        let distance = self.s.m.bin(c, Bin::Add, offset, below);
+        let near = self.s.m.cmp(c, pred::IULT, distance, span);
+        let lo = self.s.m.select(c, near, sum, zero);
+        let hi = self.s.m.select(c, near, hi, zero);
+        let guard = guard.map_or(near, |active| self.s.m.bin(c, Bin::And, active, near));
+        Some(self.memory(lo, hi, Some(guard)))
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -11225,6 +11283,18 @@ impl<'a> Lower<'a> {
         }
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
+        let root = if index.is_none() && !typed && narrow.is_none() {
+            self.builder_root_memory(src, off, guard)
+        } else {
+            None
+        };
+        if let Some((_, byte)) = root {
+            off = byte;
+        }
+        let raw_handle = |lower: &mut Self| match root {
+            Some((handle, _)) => Ok(handle),
+            None => lower.handle(site, src, false, (11 | u, 0)),
+        };
         let iu = self.s.m.undef(self.s.t.i32);
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
@@ -11240,7 +11310,7 @@ impl<'a> Lower<'a> {
                 }
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = raw_handle(self)?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -11322,7 +11392,7 @@ impl<'a> Lower<'a> {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
+                    (raw_handle(self)?, [byte, iu, iu])
                 }
                 Some(index) => {
                     let stride = used.map_or(0, |u| u.stride);
@@ -11332,7 +11402,7 @@ impl<'a> Lower<'a> {
                     let h = self.handle(site, src, false, (12 | u, stride))?;
                     (h, [index, off, iu])
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => (raw_handle(self)?, [off, iu, iu]),
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -11425,7 +11495,7 @@ impl<'a> Lower<'a> {
                     // A raw buffer (stride 1) written by index: the index is the byte.
                     Some(index) if used.is_some_and(|u| u.stride == 1) => {
                         let byte = self.s.m.bin(c, Bin::Add, index, off);
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        args.push(raw_handle(self)?);
                         args.extend([byte, iu]);
                     }
                     Some(index) => {
@@ -11437,7 +11507,7 @@ impl<'a> Lower<'a> {
                         args.extend([index, off]);
                     }
                     None => {
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        args.push(raw_handle(self)?);
                         args.extend([off, iu]);
                     }
                 }
@@ -11459,7 +11529,7 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = raw_handle(self)?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -11514,7 +11584,7 @@ impl<'a> Lower<'a> {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let h = raw_handle(self)?;
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -11540,7 +11610,7 @@ impl<'a> Lower<'a> {
                     )
                 }
                 None => {
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let h = raw_handle(self)?;
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
