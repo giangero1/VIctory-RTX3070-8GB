@@ -284,16 +284,5 @@ fn worker() {
         while make_way() {
             std::thread::yield_now();
         }
-        // Slots left due: another pass at once over the same heap, unless
-        // a newer one was handed meanwhile (`VICTORY_HEAP_WORKER_CHAIN=0` disables).
-        static CHAIN: OnceLock<bool> = OnceLock::new();
-        if *CHAIN.get_or_init(|| std::env::var_os("VICTORY_HEAP_WORKER_CHAIN").is_none_or(|v| v != "0"))
-            && crate::draw::BACKLOG_LEFT.load(Relaxed)
-        {
-            let mut next = lock(&job.heap);
-            if next.is_none() {
-                *next = Some(heap);
-            }
-        }
     }
 }
