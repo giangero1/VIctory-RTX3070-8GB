@@ -1314,6 +1314,11 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
+        if p.stages.iter().any(|s| s.shader.draws_sky)
+            && let Some(&sky) = self.targets.first()
+        {
+            crate::ambient::sky_drawn(sky);
+        }
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -2771,11 +2776,16 @@ impl State {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
+        let sampler_heap = (self.heaps[1] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[1] as This).host().map(|h| h.descriptor_heap()))
+            .flatten();
         crate::ambient::after(list, role, &Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
+            view_heap: heap.descriptor_heap(),
+            sampler_heap,
         })
     }
 
@@ -3339,6 +3349,8 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                // (What shaders ask of a typed view in a table: its kind.)
+                host.dynamic_word(index, crate::descriptor::view(table + u64::from(k) * 32).as_ref());
                 let is_half = half.iter().any(|&(s, at)| s == slot && at / 8 == k);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.

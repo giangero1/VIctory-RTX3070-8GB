@@ -83,6 +83,9 @@ pub(crate) struct Shader {
     /// A compute program's thread group size, as the console runs it.
     #[cfg(windows)]
     group: OnceLock<Option<[u32; 3]>>,
+    /// Its output can provide the sky dome for ambient lighting.
+    #[cfg(windows)]
+    pub(crate) draws_sky: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -145,6 +148,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 limited_twin: OnceLock::new(),
                 #[cfg(windows)]
                 group: OnceLock::new(),
+                #[cfg(windows)]
+                draws_sky: bytes.windows(crate::ambient::SKY.len()).any(|w| w == crate::ambient::SKY),
             })
         })
         .clone()
@@ -234,6 +239,7 @@ impl Shader {
                     walks: OnceLock::new(),
                     ambient: self.ambient,
                     idle_without_rays: self.idle_without_rays,
+                    draws_sky: self.draws_sky,
                 })
             })
             .clone()
