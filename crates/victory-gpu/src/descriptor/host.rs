@@ -321,6 +321,215 @@ impl Made {
 
 const KEPT_PIECES: usize = 64;
 
+/// Free dynamic slots, kept as runs so that a table gets the smallest run
+/// that holds it, and a given back run joins its neighbours (`AvatarManz#96`).
+struct Pool {
+    taken: Vec<bool>,
+    at: std::collections::BTreeMap<usize, usize>,
+    by_len: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>,
+    end: usize,
+}
+
+impl Pool {
+    fn new(n: usize) -> Self {
+        let mut by_len = std::collections::BTreeMap::new();
+        if n != 0 {
+            by_len.insert(n, std::collections::BTreeSet::from([0]));
+        }
+        Self {
+            taken: vec![false; n],
+            at: if n == 0 { Default::default() } else { [(0, n)].into() },
+            by_len,
+            end: n,
+        }
+    }
+
+    fn free(&self) -> u32 {
+        self.at.values().sum::<usize>() as u32
+    }
+
+    fn add(&mut self, start: usize, len: usize) {
+        self.at.insert(start, len);
+        self.by_len.entry(len).or_default().insert(start);
+    }
+
+    fn remove(&mut self, start: usize, len: usize) {
+        self.at.remove(&start);
+        if let Some(starts) = self.by_len.get_mut(&len) {
+            starts.remove(&start);
+            if starts.is_empty() {
+                self.by_len.remove(&len);
+            }
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let (&len, starts) = self.by_len.range(n..).next()?;
+        let start = *starts.first()?;
+        self.remove(start, len);
+        if len > n {
+            self.add(start + n, len - n);
+        }
+        self.taken[start..start + n].fill(true);
+        Some(start)
+    }
+
+    fn last_run(&self) -> Option<(usize, usize)> {
+        let (&at, &len) = self.at.iter().next_back()?;
+        Some((at, len))
+    }
+
+    fn first_run(&self) -> Option<(usize, usize)> {
+        let (&at, &len) = self.at.iter().next()?;
+        Some((at, len))
+    }
+
+    fn take_at(&mut self, start: usize, n: usize) {
+        let len = self.at[&start];
+        self.remove(start, len);
+        if len > n {
+            self.add(start + n, len - n);
+        }
+        self.taken[start..start + n].fill(true);
+    }
+
+    fn give(&mut self, start: usize, n: usize) -> u32 {
+        let end = (start + n).min(self.end);
+        let (mut lo, mut hi) = (start, end.max(start));
+        while lo > 0 && !self.taken[lo - 1] {
+            let Some((&at, &len)) = self.at.range(..lo).next_back() else { break };
+            if at + len != lo {
+                break;
+            }
+            self.remove(at, len);
+            lo = at;
+        }
+        while hi < self.end && !self.taken[hi] {
+            let Some((&at, &len)) = self.at.range(hi..).next() else { break };
+            if at != hi {
+                break;
+            }
+            self.remove(at, len);
+            hi += len;
+        }
+        let given = self.taken[start..end].iter().filter(|taken| **taken).count() as u32;
+        self.taken[start..end].fill(false);
+        if hi > lo {
+            self.add(lo, hi - lo);
+        }
+        given
+    }
+}
+
+/// The dynamic slot pool cut into 8 shards, each with its own lock.
+struct Pools {
+    shards: Box<[Mutex<Pool>]>,
+    size: usize,
+    next: std::sync::atomic::AtomicUsize,
+    wide: Mutex<()>,
+}
+
+impl Pools {
+    const SHARDS: usize = 8;
+
+    fn new(n: usize) -> Self {
+        let size = n.div_ceil(Self::SHARDS).max(1);
+        let mut left = n;
+        let shards = (0..Self::SHARDS)
+            .map(|_| {
+                let take = left.min(size);
+                left -= take;
+                Mutex::new(Pool::new(take))
+            })
+            .collect();
+        Self {
+            shards,
+            size,
+            next: Default::default(),
+            wide: Mutex::new(()),
+        }
+    }
+
+    fn free(&self) -> u32 {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).free())
+            .sum()
+    }
+
+    fn take(&self, n: usize) -> Option<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if n == 0 {
+            return None;
+        }
+        if n > self.size {
+            return self.take_wide(n);
+        }
+        let first = self.next.fetch_add(1, Relaxed) % self.shards.len();
+        for i in 0..self.shards.len() {
+            let shard = (first + i) % self.shards.len();
+            let mut pool = self.shards[shard].lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(local) = pool.take(n) {
+                return Some(shard * self.size + local);
+            }
+        }
+        None
+    }
+
+    fn take_wide(&self, n: usize) -> Option<usize> {
+        let _wide = self.wide.lock().unwrap_or_else(|e| e.into_inner());
+        let mut got: Vec<(usize, usize)> = Vec::new();
+        for shard in 0..self.shards.len() {
+            let mut need = n;
+            let mut at = shard;
+            let mut start = 0;
+            let mut spans = Vec::new();
+            while need > 0 && at < self.shards.len() {
+                let mut pool = self.shards[at].lock().unwrap_or_else(|e| e.into_inner());
+                let Some((local, have)) = (if at == shard {
+                    pool.last_run()
+                } else {
+                    pool.first_run()
+                }) else {
+                    break;
+                };
+                let take = have.min(need);
+                pool.take_at(local, take);
+                if at == shard {
+                    start = local;
+                }
+                spans.push((at * self.size + local, take));
+                need -= take;
+                at += 1;
+            }
+            if need == 0 {
+                return Some(shard * self.size + start);
+            }
+            for (at, len) in spans {
+                got.push((at, len));
+            }
+            for (at, len) in got.drain(..) {
+                self.give(at, len);
+            }
+        }
+        None
+    }
+
+    fn give(&self, at: usize, n: usize) -> u32 {
+        let mut left = at;
+        let end = at + n;
+        let mut given = 0;
+        while left < end {
+            let shard = (left / self.size).min(self.shards.len() - 1);
+            let shard_end = ((shard + 1) * self.size).min(end);
+            let mut pool = self.shards[shard].lock().unwrap_or_else(|e| e.into_inner());
+            given += pool.give(left - shard * self.size, shard_end - left);
+            left = shard_end;
+        }
+        given
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -345,23 +554,11 @@ pub(crate) struct HostHeap {
     /// Sharded across `KEPT_PIECES` locks so parallel recording threads do
     /// not contend on one mutex (upstream `VICTORY_HEAP_LOCKS`).
     kept: [Mutex<Vec<Option<ID3D12Resource>>>; KEPT_PIECES],
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
-    /// How many dynamic slots are free (changed under `next`'s lock): with
-    /// fewer than a table needs, the search is not made. Once the world
-    /// had taken them all, every later table of the frame searched every
-    /// slot before it was refused.
+    /// Sharded best-fit pool of free dynamic slots (by lists not yet reset).
+    pool: Pools,
+    /// How many dynamic slots are free: with fewer than a table needs,
+    /// the search is not made.
     free: std::sync::atomic::AtomicU32,
-    /// The shortest table that found no run of free slots since slots were
-    /// last given back (changed under `next`'s lock; `u32::MAX`: none).
-    /// Until something is given back the free runs only shrink, so a table
-    /// of that length or longer is refused without the search. Enough
-    /// slots were free, but in pieces, and every such table walked the
-    /// whole ring before it was refused: 0.33 ms each with 131,072 slots,
-    /// 1.0 s of the recording threads in a frame that refused 3,143 (run
-    /// 45), under the lock all of them need.
-    too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -1342,26 +1539,6 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
-/// Find the first contiguous run in next-fit order. A run that starts
-/// before the cursor can finish after it, up to `n - 1` slots beyond.
-fn find_dynamic_run(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
-    let prefix_end = if cursor == 0 {
-        0
-    } else {
-        (cursor + n - 1).min(taken.len())
-    };
-    for (base, slots) in [(cursor, &taken[cursor..]), (0, &taken[..prefix_end])] {
-        let mut run = 0;
-        for (offset, &used) in slots.iter().enumerate() {
-            run = if used { 0 } else { run + 1 };
-            if run == n {
-                return Some(base + offset + 1 - n);
-            }
-        }
-    }
-    None
-}
-
 /// Dynamic slots for a capped view heap: `VICTORY_DYNAMIC_SLOTS`, default
 /// [`DYNAMIC`], never more than half of `null` (the heap's last slot). A
 /// host without a cap keeps the default.
@@ -1510,9 +1687,8 @@ impl HostHeap {
             made: Made::new(count as usize),
             copied: std::sync::OnceLock::new(),
             kept: std::array::from_fn(|p| Mutex::new(vec![None; (total_slots + KEPT_PIECES - 1 - p) / KEPT_PIECES])),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            pool: Pools::new(extra as usize),
             free: std::sync::atomic::AtomicU32::new(extra),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -1625,18 +1801,9 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        let found = enough
-            .then(|| find_dynamic_run(taken, *next as usize, n))
-            .flatten();
+        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n;
+        let found = if enough { self.pool.take(n as usize) } else { None };
         let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
-            }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
@@ -1649,9 +1816,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % DYNAMIC as usize) as u32;
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + first as u32)
     }
 
@@ -2616,13 +2781,10 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let end = (at + n).min(self.dynamic);
+        if end > at {
+            let given = self.pool.give(at as usize, (end - at) as usize);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
     }
 
@@ -5371,19 +5533,19 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_slots_can_span_the_search_cursor() {
-        let Some(heap) = HostHeap::new(false, 4) else {
-            return; // no host GPU
-        };
-        let first = heap.dynamic(heap.dynamic).unwrap();
-        heap.release(first, 12);
-        assert_eq!(heap.dynamic(12), Some(first));
-
-        // The cursor is at 12 and everything is taken. Free slots 10..14:
-        // the only four-slot run starts before the cursor and ends after it.
-        heap.release(first + 10, 4);
-        assert_eq!(heap.dynamic(4), Some(first + 10));
-        eprintln!("allocated the free run across the cursor");
+    fn the_dynamic_shards_keep_runs_whole_and_join_given_back_ones() {
+        let pools = Pools::new(64);
+        let a = pools.take(8).unwrap();
+        let b = pools.take(8).unwrap();
+        let c = pools.take(8).unwrap();
+        assert!(a + 8 <= b && b + 8 <= c, "{a} {b} {c}");
+        assert_eq!(pools.give(a, 8), 8);
+        assert_eq!(pools.give(a + 8 + 8, 8), 8);
+        assert_eq!(pools.give(b, 8), 8);
+        assert_eq!(pools.free(), 64);
+        let wide = pools.take(24).unwrap();
+        assert_eq!(wide, a);
+        assert_eq!(pools.free(), 40);
     }
 }
 

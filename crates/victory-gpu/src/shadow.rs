@@ -1831,7 +1831,7 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
     let threads = (len / PER_THREAD).clamp(1, 6);
     if threads == 1 {
         // SAFETY: the caller's.
-        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+        unsafe { copy_streaming(src, dst, len) };
         return;
     }
     let (src, dst, each) = (src as usize, dst as usize, len.div_ceil(threads));
@@ -1841,10 +1841,79 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
             let n = each.min(len - at);
             s.spawn(move || {
                 // SAFETY: a part of the caller's ranges.
-                unsafe { std::ptr::copy_nonoverlapping((src + at) as *const u8, (dst + at) as *mut u8, n) };
+                unsafe { copy_streaming((src + at) as *const u8, (dst + at) as *mut u8, n) };
             });
         }
     });
+}
+
+/// Copies `len` bytes whose destination the CPU does not read again soon (a
+/// snapshot, compared only after the card ran), with AVX2 streaming stores
+/// (`VICTORY_STREAM_COPY=0`: a plain copy).
+///
+/// # Safety
+/// Both ranges are valid for `len` bytes and do not overlap.
+pub(crate) unsafe fn copy_streaming(src: *const u8, dst: *mut u8, len: usize) {
+    const FEW: usize = 4096;
+    #[cfg(target_arch = "x86_64")]
+    if len >= FEW && streaming() {
+        // SAFETY: the caller's; AVX2 is checked by `streaming`.
+        unsafe { stream_avx2(src, dst, len) };
+        return;
+    }
+    // SAFETY: the caller's.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+fn streaming() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("avx2")
+                && std::env::var_os("VICTORY_STREAM_COPY").is_none_or(|v| v != "0")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_avx2(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+    let head = (dst as usize).wrapping_neg() & 31;
+    // SAFETY: the caller's ranges throughout; `head < 32 <= len`, and the
+    // streamed part is whole 32-byte blocks inside them, `dst` aligned.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, head);
+        let (s, d) = (src.add(head), dst.add(head));
+        let blocks = (len - head) / 32;
+        let mut i = 0;
+        while i + 4 <= blocks {
+            let a = _mm256_loadu_si256(s.add(i * 32).cast::<__m256i>());
+            let b = _mm256_loadu_si256(s.add(i * 32 + 32).cast::<__m256i>());
+            let c = _mm256_loadu_si256(s.add(i * 32 + 64).cast::<__m256i>());
+            let e = _mm256_loadu_si256(s.add(i * 32 + 96).cast::<__m256i>());
+            _mm256_stream_si256(d.add(i * 32).cast::<__m256i>(), a);
+            _mm256_stream_si256(d.add(i * 32 + 32).cast::<__m256i>(), b);
+            _mm256_stream_si256(d.add(i * 32 + 64).cast::<__m256i>(), c);
+            _mm256_stream_si256(d.add(i * 32 + 96).cast::<__m256i>(), e);
+            i += 4;
+        }
+        while i < blocks {
+            _mm256_stream_si256(
+                d.add(i * 32).cast::<__m256i>(),
+                _mm256_loadu_si256(s.add(i * 32).cast::<__m256i>()),
+            );
+            i += 1;
+        }
+        let done = head + blocks * 32;
+        std::ptr::copy_nonoverlapping(src.add(done), dst.add(done), len - done);
+        _mm_sfence();
+    }
 }
 
 /// Whether the snapshots of a submission's shader-written ranges, and the
@@ -2026,7 +2095,7 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
                 for (src, dst, len) in group {
                     // SAFETY: the caller's ranges: a host copy's mapping and
                     // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    unsafe { copy_streaming(src as *const u8, dst as *mut u8, len) };
                 }
             }));
         }
@@ -3546,7 +3615,7 @@ impl Shadow {
                     let (lo, hi) = (lo.max(from), hi.min(to));
                     // SAFETY: as below; `hi <= total`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                        copy_streaming(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
                     }
                     kept.0[piece] = whole;
                 }
@@ -4530,7 +4599,7 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        crate::host::copy_streamed(at, from as *const u8, to - from);
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);

@@ -65,6 +65,78 @@ core::arch::global_asm!(
     "    mov rdi, r10",
     "    xor eax, eax",
     "    ret",
+    ".globl victory_copy_streaming",
+    ".globl victory_copy_streaming_at",
+    ".globl victory_copy_streaming_after",
+    ".globl victory_copy_streaming_fault",
+    "victory_copy_streaming:",
+    // rcx: to (dst), rdx: from (src), r8: len. Uses only volatile registers.
+    "    test r8, r8",
+    "    jz 5f",
+    "    mov r9, rcx",
+    "    neg r9",
+    "    and r9, 31",
+    "    cmp r9, r8",
+    "    cmova r9, r8",
+    "    sub r8, r9",
+    "victory_copy_streaming_at:",
+    "    test r9, r9",
+    "    jz 2f",
+    "1:",
+    "    mov al, byte ptr [rdx]",
+    "    mov byte ptr [rcx], al",
+    "    inc rdx",
+    "    inc rcx",
+    "    dec r9",
+    "    jnz 1b",
+    "2:",
+    "    mov r9, r8",
+    "    shr r9, 7",
+    "    jz 3f",
+    "    and r8, 127",
+    "20:",
+    "    vmovdqu ymm0, ymmword ptr [rdx]",
+    "    vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "    vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "    vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "    vmovntdq ymmword ptr [rcx], ymm0",
+    "    vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "    vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "    vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "    add rdx, 128",
+    "    add rcx, 128",
+    "    dec r9",
+    "    jnz 20b",
+    "3:",
+    "    cmp r8, 32",
+    "    jb 4f",
+    "    vmovdqu ymm0, ymmword ptr [rdx]",
+    "    vmovntdq ymmword ptr [rcx], ymm0",
+    "    add rdx, 32",
+    "    add rcx, 32",
+    "    sub r8, 32",
+    "    jmp 3b",
+    "4:",
+    "    test r8, r8",
+    "    jz 5f",
+    "40:",
+    "    mov al, byte ptr [rdx]",
+    "    mov byte ptr [rcx], al",
+    "    inc rdx",
+    "    inc rcx",
+    "    dec r8",
+    "    jnz 40b",
+    "victory_copy_streaming_after:",
+    "5:",
+    "    sfence",
+    "    vzeroupper",
+    "    mov eax, 1",
+    "    ret",
+    "victory_copy_streaming_fault:",
+    "    sfence",
+    "    vzeroupper",
+    "    xor eax, eax",
+    "    ret",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -75,6 +147,10 @@ unsafe extern "C" {
     fn victory_write_guarded(to: *mut u8, from: *const u8, len: usize) -> u32;
     static victory_write_guarded_at: u8;
     static victory_write_guarded_fault: u8;
+    fn victory_copy_streaming(to: *mut u8, from: *const u8, len: usize) -> u32;
+    static victory_copy_streaming_at: u8;
+    static victory_copy_streaming_after: u8;
+    static victory_copy_streaming_fault: u8;
 }
 
 /// Whether copies of title memory into host memory are made in place
@@ -174,6 +250,18 @@ fn install() {
             }
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        let stream_lo = (&raw const victory_copy_streaming_at) as u64;
+        let stream_hi = (&raw const victory_copy_streaming_after) as u64;
+        if (stream_lo..stream_hi).contains(&context.Rip) {
+            const READ: usize = 0;
+            let read = r.NumberParameters >= 1 && r.ExceptionInformation[0] == READ;
+            let gone = (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && read;
+            if gone || r.ExceptionCode == EXCEPTION_GUARD_PAGE {
+                context.Rip = (&raw const victory_copy_streaming_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         if context.Rip == (&raw const victory_write_guarded_at) as u64 {
             const WRITE: usize = 1;
             let write = r.NumberParameters >= 1 && r.ExceptionInformation[0] == WRITE;
@@ -250,6 +338,55 @@ pub(crate) fn write(to: *mut u8, from: *const u8, len: usize) -> bool {
         WRITE_COUNT[1].fetch_add(len as u64, Relaxed);
     } else {
         WRITE_COUNT[2].fetch_add(1, Relaxed);
+    }
+    whole
+}
+
+#[cfg(target_arch = "x86_64")]
+fn guarded_streaming(to: *mut u8, from: *const u8, len: usize) -> bool {
+    install();
+    // SAFETY: `to` is host memory of `len` bytes; any missing source page
+    // redirects to `victory_copy_streaming_fault` returning 0.
+    unsafe { victory_copy_streaming(to, from, len) != 0 }
+}
+
+fn stream_refresh_on() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            on()
+                && std::is_x86_feature_detected!("avx2")
+                && std::env::var_os("VICTORY_STREAM_REFRESH").is_none_or(|v| v != "0")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// With [`on`] and AVX2 (`VICTORY_STREAM_REFRESH!=0`): copies `len >= 4096`
+/// bytes of title memory into a host copy with non-temporal streaming stores.
+pub(crate) fn copy_streaming(to: *mut u8, from: *const u8, len: usize) -> bool {
+    const FEW: usize = 4096;
+    if len < FEW || !stream_refresh_on() {
+        return false;
+    }
+    if faulted_lately(from as usize, len) {
+        COUNT[3].fetch_add(1, Relaxed);
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let whole = guarded_streaming(to, from, len);
+    #[cfg(not(target_arch = "x86_64"))]
+    let whole = false;
+    if whole {
+        COUNT[0].fetch_add(1, Relaxed);
+        COUNT[1].fetch_add(len as u64, Relaxed);
+    } else {
+        COUNT[2].fetch_add(1, Relaxed);
+        note_fault(from as usize, len);
     }
     whole
 }
@@ -412,6 +549,36 @@ mod tests {
         // Caller-saved registers intact: valid write still succeeds.
         assert!(guarded_write(base, src.as_ptr(), PAGE));
         // SAFETY: the test's reservation.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn streaming_copy_handles_alignments_and_missing_pages() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let src: Vec<u8> = (0..131_072usize).map(|i| (i * 131 + 7) as u8).collect();
+        for len in [0usize, 1, 31, 32, 33, 127, 4095, 4096, 4097, 65_539] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2), (31, 31), (17, 64)] {
+                let mut buf = vec![0xEEu8; len + 128];
+                assert!(guarded_streaming(
+                    unsafe { buf.as_mut_ptr().add(da) },
+                    unsafe { src.as_ptr().add(sa) },
+                    len
+                ));
+                assert_eq!(&buf[da..da + len], &src[sa..sa + len], "len {len} da {da} sa {sa}");
+                assert!(buf[..da].iter().chain(&buf[da + len..]).all(|&b| b == 0xEE));
+            }
+        }
+        // Fault recovery when the second page is uncommitted.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as *mut u8;
+        assert!(!base.is_null());
+        assert!(!unsafe { VirtualAlloc(base.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        unsafe { std::slice::from_raw_parts_mut(base, PAGE) }.fill(0xCD);
+        let mut to = vec![0u8; 2 * PAGE];
+        assert!(!guarded_streaming(to.as_mut_ptr(), base, 2 * PAGE));
+        assert!(guarded_streaming(to.as_mut_ptr(), base, PAGE));
+        assert!(to[..PAGE].iter().all(|&b| b == 0xCD));
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 }

@@ -9575,6 +9575,16 @@ fn wide_textures() -> bool {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_as(dst, src, len, title_dst, false);
+}
+
+/// [`copy_mapped`] into a host copy's CPU side, using AVX2 streaming stores
+/// for `len >= 4096` (`VICTORY_STREAM_REFRESH=0` disables).
+pub(crate) fn copy_streamed(dst: *mut u8, src: *const u8, len: usize) {
+    copy_mapped_as(dst, src, len, false, true);
+}
+
+fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -9609,7 +9619,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let moved = std::time::Instant::now();
     // Into host memory: in place first, if asked for (`crate::plaincopy`);
     // through the kernel if that is off or met a page that was not there.
-    let whole = (!title_dst && crate::plaincopy::copy(dst, src, len)) || read(src, dst, len);
+    let in_place = !title_dst
+        && ((stream && crate::plaincopy::copy_streaming(dst, src, len))
+            || crate::plaincopy::copy(dst, src, len));
+    let whole = in_place || read(src, dst, len);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
