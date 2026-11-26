@@ -80,6 +80,18 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Copies numbered, by what named them first ([`Named`]).
+    by: [u32; 4],
+    /// A page the current [`ready`] named found no number left.
+    short: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Named {
+    View,
+    Pair,
+    Units,
+    Fault,
 }
 
 // SAFETY: the mappings are of buffers the struct owns; all access is under
@@ -94,6 +106,9 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+    /// Every page the dispatch names has a copy, or is not the title's
+    /// memory. False once the numbers run out ([`COPIES`]).
+    pub(crate) whole: bool,
 }
 
 impl Memory {
@@ -116,13 +131,15 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            by: [0; 4],
+            short: false,
         })
     }
 
     /// Gives the page of `address` its copy, if it has none and the memory
     /// is the title's (`why`: for the trace, `crate::bvhtrace`): the index
     /// in `copies` of the copy that holds the page, if one does.
-    fn map(&mut self, address: u64, why: &str) -> Option<usize> {
+    fn map(&mut self, address: u64, named: Named, why: &str) -> Option<usize> {
         #[cfg(not(feature = "diagnostics"))]
         let _ = why;
         let page = address / PAGE;
@@ -162,6 +179,7 @@ impl Memory {
             Some(n) => n,
             None if self.copies.len() < COPIES as usize => {
                 self.copies.push(shadow.clone());
+                self.by[named as usize] += 1;
                 let n = self.copies.len() - 1;
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
@@ -184,9 +202,18 @@ impl Memory {
                 n
             }
             None => {
+                self.short = true;
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
-                    tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros")
+                    let [views, pairs, units, faults] = self.by;
+                    tracing::warn!(
+                        COPIES,
+                        views,
+                        pairs,
+                        units,
+                        faults,
+                        "title memory by address: no number left for another copy; its pages read zeros (numbered so far, by what named them first)"
+                    )
                 });
                 return None;
             }
@@ -265,16 +292,16 @@ impl Memory {
             }
         }
         for page in pages {
-            self.map(u64::from(page) * PAGE, "fault");
+            self.map(u64::from(page) * PAGE, Named::Fault, "fault");
         }
     }
 
     /// What a dispatch names: the copy around `address` and the 4 MiB
     /// after it (their indices in `copies`).
-    fn name(&mut self, address: u64, why: &str) -> [Option<usize>; 2] {
+    fn name(&mut self, address: u64, named: Named, why: &str) -> [Option<usize>; 2] {
         [
-            self.map(address, why),
-            self.map((address & !(CELL - 1)) + CELL, why),
+            self.map(address, named, why),
+            self.map((address & !(CELL - 1)) + CELL, named, why),
         ]
     }
 }
@@ -316,11 +343,12 @@ pub(crate) fn ready(
         m.refused.clear();
         m.take_faults();
     }
+    m.short = false;
     let numbered = m.copies.len();
     // The copies the dispatch names, and those of list upload memory.
     let mut named = Vec::new();
     for &address in addresses {
-        named.extend(m.name(address, "root view").into_iter().flatten());
+        named.extend(m.name(address, Named::View, "root view").into_iter().flatten());
     }
     // List upload memory (`crate::list::upload`): the builder reaches it
     // through pointers it reads out of its root views. A chunk is a
@@ -328,7 +356,7 @@ pub(crate) fn ready(
     let mut upload = Vec::new();
     if let Some((start, len)) = crate::list::upload::span() {
         for chunk in (start..start + len).step_by(crate::list::upload::CHUNK) {
-            upload.extend(m.map(chunk, "upload memory"));
+            upload.extend(m.map(chunk, Named::View, "upload memory"));
         }
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
@@ -343,9 +371,9 @@ pub(crate) fn ready(
             && (1..=0xFF).contains(&high)
             && c >= 0x1_0000
         {
-            named.extend(m.name(u64::from(c) | u64::from(high) << 32, "constant pair").into_iter().flatten());
+            named.extend(m.name(u64::from(c) | u64::from(high) << 32, Named::Pair, "constant pair").into_iter().flatten());
         } else if c >= 0x0100_0000 {
-            named.extend(m.name(u64::from(c) << 8, "constant in 256 bytes").into_iter().flatten());
+            named.extend(m.name(u64::from(c) << 8, Named::Units, "constant in 256 bytes").into_iter().flatten());
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
@@ -418,5 +446,6 @@ pub(crate) fn ready(
         directory: m.directory.2,
         faults: m.faults.2,
         base,
+        whole: !m.short,
     })
 }

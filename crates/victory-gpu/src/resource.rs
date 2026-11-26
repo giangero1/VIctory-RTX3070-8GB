@@ -1637,17 +1637,35 @@ const DEFAULT_TEXTURE_ROOM_PCT: u64 = crate::host::VRAM_EVICT_SOFT_PCT - 2;
 
 #[cfg(windows)]
 fn parse_room_percent(raw: Option<&str>) -> u64 {
+    parse_room_percent_with_budget(raw, None)
+}
+
+#[cfg(windows)]
+fn default_texture_room_percent(budget: Option<u64>) -> u64 {
+    budget
+        .filter(|&bytes| bytes != 0 && bytes <= 8 * (1024u64 << 30))
+        .map_or(DEFAULT_TEXTURE_ROOM_PCT, |_| 94)
+}
+
+#[cfg(windows)]
+fn parse_room_percent_with_budget(raw: Option<&str>, budget: Option<u64>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_TEXTURE_ROOM_PCT, |percent| percent.clamp(50, 97))
+        .map_or_else(|| default_texture_room_percent(budget), |percent| percent.clamp(50, 97))
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
 /// textures picked by index are made ([`room`]): [`DEFAULT_TEXTURE_ROOM_PCT`]
-/// (80) unless `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97).
+/// (or 94 % on <= 8 GiB cards) unless `VICTORY_TEXTURE_ROOM_PERCENT` says
+/// another (50 to 97).
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| parse_room_percent(std::env::var("VICTORY_TEXTURE_ROOM_PERCENT").ok().as_deref()))
+    *PERCENT.get_or_init(|| {
+        let budget = crate::host::host()
+            .and_then(|h| h.video_memory())
+            .map(|[budget, ..]| budget);
+        parse_room_percent_with_budget(std::env::var("VICTORY_TEXTURE_ROOM_PERCENT").ok().as_deref(), budget)
+    })
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture

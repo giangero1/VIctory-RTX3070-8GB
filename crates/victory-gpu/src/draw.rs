@@ -63,6 +63,27 @@ impl HeapBufferRanges {
     }
 }
 
+type Ranges = std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64, u64)>;
+type Spans = std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, HeapBufferRanges)>;
+struct HeapBufferCache {
+    passes: u64,
+    ranges: Ranges,
+    spans: Spans,
+}
+static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, HeapBufferCache>>> =
+    std::sync::Mutex::new(None);
+
+/// Release retained buffer-pass copies when a host descriptor heap is dropped.
+pub(crate) fn forget_heap_ranges(heap: &crate::descriptor::host::HostHeap) {
+    let key = std::ptr::from_ref(heap) as usize;
+    let removed = RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|heaps| heaps.remove(&key));
+    drop(removed);
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -1629,6 +1650,10 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
+                if !ready.whole && crate::pipeline::is_builder(self.pipeline as This) {
+                    crate::pipeline::builder_off("title memory by address has no number left for another copy");
+                    return false;
+                }
                 Some(ready)
             } else {
                 None
@@ -2032,15 +2057,6 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
         // `VICTORY_HEAP_RESCAN_FRAMES`), because a view of a released resource
         // goes stale without a write, and a slot written before its memory had
         // a host copy is only made then.
-        type Ranges = std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64, u64)>;
-        type Spans = std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, HeapBufferRanges)>;
-        struct HeapBufferCache {
-            passes: u64,
-            ranges: Ranges,
-            spans: Spans,
-        }
-        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, HeapBufferCache>>> =
-            std::sync::Mutex::new(None);
         static RESCAN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let rescan = *RESCAN.get_or_init(|| {
             std::env::var("VICTORY_HEAP_RESCAN_FRAMES")
