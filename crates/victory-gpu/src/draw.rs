@@ -1364,6 +1364,7 @@ impl State {
                 list,
                 &t.used,
                 &t.host.root_indexed_views,
+                &t.host.half_views,
                 &t.used_written,
                 t.write_unknown,
                 compute,
@@ -3117,6 +3118,7 @@ impl State {
         list: &HostList,
         used: &[UsedResource],
         indexed: &[RootIndexedView],
+        half: &[(u8, u32)],
         written: &[bool],
         unknown_write: bool,
         compute: bool,
@@ -3138,6 +3140,17 @@ impl State {
             .filter(|u| u.kind == ResourceType::Cbv)
         {
             fresh.insert(u.slot);
+        }
+        for &(slot, at) in half {
+            if fresh.contains(slot) {
+                continue;
+            }
+            if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+                && let Some(view) = crate::descriptor::view(table + u64::from(at) * 4)
+                && crate::descriptor::host::half_view(&view).is_some()
+            {
+                fresh.insert(slot);
+            }
         }
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
@@ -3206,6 +3219,7 @@ impl State {
                 .iter()
                 .map(|u| u.table_offset_dwords / 8)
                 .chain(selected.last().copied())
+                .chain(half.iter().filter(|&&(s, _)| s == slot).map(|&(_, at)| at / 8))
                 .max()
                 .unwrap_or(0)
                 + 1;
@@ -3273,9 +3287,11 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let is_half = half.iter().any(|&(s, at)| s == slot && at / 8 == k);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
+                    && !is_half
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
@@ -3352,7 +3368,11 @@ impl State {
                         }
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        if is_half && let Some(twin) = crate::descriptor::host::half_view(&view) {
+                            host.make_at(index, &twin);
+                        } else {
+                            host.make_at(index, &view);
+                        }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
