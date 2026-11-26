@@ -185,7 +185,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         budget.InterlockedOr(0, 0, before);
         [allow_uav_condition]
         while (before < BUDGET) {
-            uint next = (BUDGET - before <= cost) ? BUDGET : (before + cost);
+            uint next = (BUDGET - before < cost) ? (REST ? BUDGET : before) : (before + cost);
+            if (next == before) break;
             uint prev;
             budget.InterlockedCompareExchange(0, before, next, prev);
             if (prev == before) break;
@@ -256,8 +257,13 @@ fn make() -> windows::core::Result<Clamp> {
     make_for(device)
 }
 
+fn rest() -> bool {
+    std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1")
+}
+
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    let source = SOURCE.replace("REST ?", if rest() { "true ?" } else { "false ?" });
+    make_from(device, &source)
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
@@ -2643,10 +2649,17 @@ void main(uint3 g : SV_GroupID) {
             )
         };
         assert_eq!(out[0..4], [100, 1, 7, 9], "the first record fits");
-        for i in 1..counts.len() {
-            assert_eq!(out[i * 4..i * 4 + 4], [0, 0, 7, 9], "record {i} runs empty");
+        assert_eq!(out[4..8], [0, 0, 7, 9], "record 1 does not fit and runs empty");
+        if super::rest() {
+            for i in 2..counts.len() {
+                assert_eq!(out[i * 4..i * 4 + 4], [0, 0, 7, 9], "record {i} runs empty");
+            }
+            assert_eq!(spent, BUDGET_CAP, "the record that did not fit took the rest");
+        } else {
+            assert_eq!(out[8..12], [50, 1, 7, 9], "record 2 fits with REST=false");
+            assert_eq!(out[12..16], [100, 1, 7, 9], "record 3 fits with REST=false");
+            assert_eq!(spent, BUDGET_CAP - 50, "only fitting records charge the budget");
         }
-        assert_eq!(spent, BUDGET_CAP, "the record that did not fit took the rest");
     }
 
     /// The list's budget starts empty at each submission, wherever it
@@ -2730,7 +2743,11 @@ void main(uint3 g : SV_GroupID) {
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             // The small record comes after the big ones spent the budget:
             // it runs empty, in every round alike (none carries over).
-            assert_eq!(hits, 0, "round {round}: the spent budget empties the record after it");
+            assert_eq!(
+                hits,
+                if super::rest() { 0 } else { round + 1 },
+                "round {round}: with REST=false an oversized record leaves the rest of the budget"
+            );
         }
         // A recording with only the small record: the budget is empty
         // again, so it runs.
@@ -2748,7 +2765,11 @@ void main(uint3 g : SV_GroupID) {
         list.reset();
         // SAFETY: the list has run; a mapped buffer.
         let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
-        assert_eq!(hits, 1, "the budget starts empty at the next submission");
+        assert_eq!(
+            hits,
+            if super::rest() { 1 } else { 3 },
+            "the budget starts empty at the next submission"
+        );
     }
 
     /// The window check: a record nothing wrote since its window clamped

@@ -70,6 +70,8 @@ pub mod queue;
 mod queue2;
 #[cfg(windows)]
 mod reserved_windows;
+#[cfg(windows)]
+mod residency;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
