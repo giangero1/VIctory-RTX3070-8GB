@@ -1783,46 +1783,56 @@ impl State {
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
         let ranges_changed = !slots.is_empty();
-        for (n, &index) in slots.iter().enumerate() {
+        for &index in &slots {
             cache.ranges.remove(&index);
-            let Some(handle) = heap.handle(index) else {
-                continue;
-            };
-            let Some((view, key)) = host.mirror_with_key(index, handle, true) else {
-                continue;
-            };
-            // Every 256 views while the device lives (avoids excess COM calls
-            // in the 24,000–66,000 slot hot loop).
+        }
+        /// The title's heap, for the threads that look.
+        struct Shared<'a>(&'a crate::descriptor::Heap);
+        // SAFETY: a heap is free-threaded and lives until all workers finish.
+        unsafe impl Sync for Shared<'_> {}
+        impl Shared<'_> {
+            fn handle(&self, index: u32) -> Option<u64> {
+                self.0.handle(index)
+            }
+        }
+        let shared_heap = Shared(heap);
+        const AT_A_TIME: usize = 256;
+        let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
+        let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
+        crate::host::each_view(false, parts.len(), &|n| {
+            let mut looked = Vec::with_capacity(parts[n].len());
+            for &index in parts[n] {
+                let Some(handle) = shared_heap.handle(index) else { continue };
+                let Some((view, key)) = host.mirror_with_key(index, handle, true) else { continue };
+                let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else { continue };
+                #[cfg(feature = "diagnostics")]
+                if host.shows(index, &shadow.buffer) == Some(false) {
+                    HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                }
+                let Some(end) = address.checked_add(len) else { continue };
+                let srv_key = if matches!(view, crate::descriptor::View::Shader(..) | crate::descriptor::View::Placed(false, ..)) { key } else { 0 };
+                looked.push((index, shadow, address, end, srv_key));
+            }
             if alive
-                && n % 256 == 255
                 && let Some(why) = crate::descriptor::host::device_removed()
+                && !GONE.swap(true, Ordering::Relaxed)
             {
-                alive = false;
-                GONE.store(true, Ordering::Relaxed);
-                let last: Vec<String> = slots[n - 255..=n]
+                let last: Vec<String> = parts[n]
                     .iter()
                     .rev()
                     .take(64)
-                    .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
+                    .filter_map(|&i| crate::descriptor::view(shared_heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
                     .map(|s| s.chars().take(200).collect())
                     .collect();
-                tracing::error!(why, slot = index, "the host device went while buffer views of the heap were made; one of: {last:#?}");
+                tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
                 crate::host::log_removal_context();
             }
-            // The copy the slot shows (`buffer_copy`), not the one the
-            // view's range alone would find.
-            let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else {
-                continue;
-            };
-            #[cfg(feature = "diagnostics")]
-            if host.shows(index, &shadow.buffer) == Some(false) {
-                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-            }
-            let Some(end) = address.checked_add(len) else { continue };
-            let srv_key = if matches!(view, crate::descriptor::View::Shader(..) | crate::descriptor::View::Placed(false, ..)) { key } else { 0 };
+            let _ = found[n].set(looked);
+        });
+        for (index, shadow, address, end, srv_key) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
             cache.ranges.insert(index, (shadow, address, end, srv_key));
         }
         let views = cache.ranges.len() as u32;

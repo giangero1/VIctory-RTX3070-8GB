@@ -842,6 +842,127 @@ fn next_epoch() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A small worker pool for descriptor-record syncing and buffer-view passes.
+struct ViewPool {
+    state: Mutex<ViewPoolState>,
+    more: std::sync::Condvar,
+    done: std::sync::Condvar,
+}
+
+struct ViewPoolState {
+    work: Option<*const (dyn Fn(usize) + Sync)>,
+    next: usize,
+    count: usize,
+    running: usize,
+    panicked: bool,
+}
+
+// SAFETY: `work` is a `&dyn Fn(usize) + Sync` valid for the duration of `each`.
+unsafe impl Send for ViewPoolState {}
+
+impl ViewPool {
+    fn new(name: &'static str, threads: usize) -> &'static Self {
+        let pool: &'static Self = Box::leak(Box::new(Self {
+            state: Mutex::new(ViewPoolState { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            more: std::sync::Condvar::new(),
+            done: std::sync::Condvar::new(),
+        }));
+        for i in 1..threads {
+            let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || pool.help());
+        }
+        pool
+    }
+
+    fn help(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            while state.work.is_none() || state.next >= state.count {
+                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            let Some(work) = state.work else { continue };
+            let i = state.next;
+            state.next += 1;
+            state.running += 1;
+            drop(state);
+            // SAFETY: `work` lives until `running == 0` in `each`.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)(i) }));
+            state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if res.is_err() {
+                state.panicked = true;
+            }
+            state.running -= 1;
+            if state.running == 0 && state.next >= state.count {
+                self.done.notify_all();
+            }
+        }
+    }
+
+    fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        if count <= 1 {
+            if count == 1 {
+                f(0);
+            }
+            return;
+        }
+        // SAFETY: `each` waits for all workers to finish before returning.
+        let work: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(std::ptr::from_ref(f)) };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.work.is_some() {
+                state = self.done.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.work = Some(work);
+            state.next = 0;
+            state.count = count;
+            state.panicked = false;
+            self.more.notify_all();
+        }
+        loop {
+            let i = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.next >= state.count {
+                    while state.running > 0 {
+                        state = self.done.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let panicked = state.panicked;
+                    state.work = None;
+                    self.done.notify_all();
+                    if panicked {
+                        panic!("view worker panicked");
+                    }
+                    return;
+                }
+                let i = state.next;
+                state.next += 1;
+                state.running += 1;
+                i
+            };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i)));
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if res.is_err() {
+                state.panicked = true;
+            }
+            state.running -= 1;
+        }
+    }
+}
+
+/// Calls `f` with every number below `count`, on this thread and on threads
+/// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for
+/// records; 1: on this one alone).
+pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOLS: [OnceLock<&'static ViewPool>; 2] = [const { OnceLock::new() }; 2];
+    POOLS[usize::from(records)]
+        .get_or_init(|| {
+            let threads = std::env::var("VICTORY_VIEW_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(if records { 6usize } else { 4 });
+            ViewPool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
+        })
+        .each(count, f);
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
