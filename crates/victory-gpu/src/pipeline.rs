@@ -67,9 +67,9 @@ pub(crate) struct Shader {
     /// ([`Shader::walks`]).
     #[cfg(windows)]
     walks: OnceLock<bool>,
-    /// Its result gets the least indirect light ([`crate::ambient`]).
+    /// Its part in the stand-in for the indirect light ([`crate::ambient`]).
     #[cfg(windows)]
-    pub(crate) resolves_light: bool,
+    pub(crate) ambient: Option<crate::ambient::Role>,
     /// Left out without rays (`VICTORY_RAYS` has them run, and it with them).
     #[cfg(windows)]
     idle_without_rays: bool,
@@ -136,9 +136,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 walks: OnceLock::new(),
                 #[cfg(windows)]
-                resolves_light: bytes
-                    .windows(crate::ambient::PROGRAM.len())
-                    .any(|w| w == crate::ambient::PROGRAM),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 idle_without_rays: idle_without_rays(bytes),
                 #[cfg(windows)]
@@ -229,7 +227,7 @@ impl Shader {
                     limited_twin: OnceLock::new(),
                     group: OnceLock::new(),
                     walks: OnceLock::new(),
-                    resolves_light: self.resolves_light,
+                    ambient: self.ambient,
                     idle_without_rays: self.idle_without_rays,
                 })
             })
