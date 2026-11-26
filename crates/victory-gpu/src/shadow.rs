@@ -5009,6 +5009,16 @@ fn loose(
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // The window the ask takes, among those `map` holds.
     let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        let placed = holder(
+            map.range((cell, 0)..=(address, u64::MAX))
+                .filter(|(_, s)| s.place.is_some())
+                .map(|(key, _)| *key),
+            address,
+            end,
+        );
+        if let Some(key) = placed {
+            return key;
+        }
         if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
@@ -5059,6 +5069,17 @@ fn loose(
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        return Some((shadow, false));
+    }
+    // View memory mapped page by page as one stretch of a section: map the
+    // stretch once more whole and open a host heap there (`VICTORY_STRETCH=0`
+    // turns it off).
+    if let Some((s_start, s_len, shadow)) = through_another_view(address, end) {
+        let shadow = Arc::new(shadow);
+        note(&shadow);
+        if let Some(before) = map.insert((s_start, s_len), shadow.clone()) {
+            crate::host::retire(before);
+        }
         return Some((shadow, false));
     }
     // In a GPU upload heap, if asked for and there is room: one buffer in
@@ -5112,6 +5133,66 @@ fn loose(
     note(&shadow);
     map.insert((start, len), shadow.clone());
     Some((shadow, false))
+}
+
+/// Stretches shorter than this are copied: each window is a host heap.
+const STRETCH_LEAST: usize = 4 << 20;
+
+/// A window on title memory the title shows page by page: Grand Theft Auto
+/// VI maps its streaming heaps one 64 KiB view at a time, every view its
+/// own allocation, which the host cannot open as one heap, though the pages
+/// follow one another in their section (1,200 views for 75 MiB, one stretch
+/// of one section: run mem1, 2026-11-25). The stretch is mapped once more,
+/// whole, at an address of ours, and the host heap is opened there: the
+/// same pages, so nothing is copied, and the title's own views stay as they
+/// are. When the title maps other pages there, the window goes as any other
+/// ([`in_place_let_go`]).
+/// shortcut: the view of ours is never unmapped.
+fn through_another_view(address: u64, end: u64) -> Option<(u64, u64, Shadow)> {
+    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+    if std::env::var_os("VICTORY_STRETCH").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let (start, stop, section, offset) =
+        crate::inplace::stretch(address as usize, end as usize, WINDOW as usize)?;
+    let len = stop - start;
+    if len < STRETCH_LEAST {
+        return None;
+    }
+    let host = host()?;
+    // SAFETY: a section the runtime told us of, alive while it has views;
+    // the stretch is inside it.
+    let view = unsafe {
+        MapViewOfFile(section as _, FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, len)
+    };
+    if view.Value.is_null() {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            start = format_args!("{start:#x}"),
+            len,
+            "a stretch of title memory could not be mapped again"
+        );
+        return None;
+    }
+    let Ok(heap) = crate::inplace::open(&host.device, crate::inplace::From::Part(view.Value as usize, len)) else {
+        // SAFETY: the view just mapped above.
+        unsafe { UnmapViewOfFile(view) };
+        return None;
+    };
+    let Ok(buffer) = crate::inplace::place(&host.device, &heap, 0, len as u64) else {
+        // SAFETY: the view just mapped above.
+        unsafe { UnmapViewOfFile(view) };
+        return None;
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let placed = crate::inplace::Placed { buffer, heap, gpu, bias: 0 };
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        mb = len >> 20,
+        "a stretch of title memory views used in place through another view"
+    );
+    Some((start as u64, len as u64, Shadow::placed(placed, start as u64, len as u64, true)))
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,

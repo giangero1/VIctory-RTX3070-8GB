@@ -7078,6 +7078,50 @@ impl<'a> Lower<'a> {
             return r;
         }
         match name {
+            "v_dot8_i32_i4" => {
+                // Eight signed nibble products (RDNA2 ISA): each nibble is
+                // moved to the top and shifted back arithmetically. Their sum
+                // lies in [-448, 512], so only adding the accumulator can
+                // overflow, and clamp saturates that add.
+                let (s0, s1, s2) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let k28 = self.s.m.i32(28);
+                let mut dot = self.s.m.i32(0);
+                for i in 0..8 {
+                    let up = self.s.m.i32(28 - i * 4);
+                    let a = self.s.m.bin(c, Bin::Shl, s0, up);
+                    let a = self.s.m.bin(c, Bin::AShr, a, k28);
+                    let b = self.s.m.bin(c, Bin::Shl, s1, up);
+                    let b = self.s.m.bin(c, Bin::AShr, b, k28);
+                    let prod = self.s.m.bin(c, Bin::Mul, a, b);
+                    dot = self.s.m.bin(c, Bin::Add, dot, prod);
+                }
+                let r = if v.clamp {
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    let dot64 = self.s.m.cast(c, Cast::SExt, dot, i64t);
+                    let s2_64 = self.s.m.cast(c, Cast::SExt, s2, i64t);
+                    let sum = self.s.m.bin(c, Bin::Add, dot64, s2_64);
+                    let lo32 = self.s.m.i32(i32::MIN as u32);
+                    let hi32 = self.s.m.i32(i32::MAX as u32);
+                    let lo = self.s.m.cast(c, Cast::SExt, lo32, i64t);
+                    let hi = self.s.m.cast(c, Cast::SExt, hi32, i64t);
+                    let too_low = self.s.m.cmp(c, pred::SLT, sum, lo);
+                    let sum = self.s.m.select(c, too_low, lo, sum);
+                    let too_high = self.s.m.cmp(c, pred::SGT, sum, hi);
+                    let sum = self.s.m.select(c, too_high, hi, sum);
+                    self.s.m.cast(c, Cast::Trunc, sum, self.s.t.i32)
+                } else {
+                    self.s.m.bin(c, Bin::Add, dot, s2)
+                };
+                if v.omod != 0 {
+                    return Err("integer output modifiers");
+                }
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("a result without a vector register");
+                };
+                self.write(inst, Reg::V(reg), r, guard);
+                Ok(())
+            }
             "v_mad_u64_u32" => {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.
@@ -12102,5 +12146,46 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// `v_dot8_i32_i4 v0, v1, v2, v3` decodes, and translates (clamped too)
+    /// in a program that stores its result, so it is not dropped as dead.
+    #[test]
+    fn signed_nibble_dot_product_translates() {
+        let dot = |clamp: u32| [0xCC18_4000 | clamp << 15, 0x101 | 0x102 << 9 | 0x103 << 18 | 3 << 27];
+        let program = |body: [u32; 2]| {
+            let mut words = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+                0xFA00_0000,
+            ];
+            // v_mov_b32 v1..v4, s0..s3
+            words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
+            words.extend(body);
+            words.extend([0xE070_0000, 0x8002_0000, S_ENDPGM]); // buffer_store_dword v0
+            words
+        };
+        let code: Vec<u8> = program(dot(0)).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let names: Vec<_> = crate::gfx10::decode(&code).unwrap().iter().map(|i| i.name()).collect();
+        assert!(names.contains(&Some("v_dot8_i32_i4")), "{names:?}");
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let constants = RootParam { sgprs: 4, ..root(RootType::Constants, 0, 0) };
+        for clamp in [0, 1] {
+            lower_with(
+                &program(dot(clamp)),
+                vec![constants, root(RootType::Table, 4, 1)],
+                vec![buffer],
+            )
+            .unwrap_or_else(|e| panic!("clamp {clamp}: {e}"));
+        }
     }
 }

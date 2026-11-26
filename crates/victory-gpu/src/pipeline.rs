@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// Its result gets the least indirect light ([`crate::ambient`]).
     #[cfg(windows)]
     pub(crate) resolves_light: bool,
+    /// Left out without rays (`VICTORY_RAYS` has them run, and it with them).
+    #[cfg(windows)]
+    idle_without_rays: bool,
     /// Translated for dispatches by thread counts whose last groups are cut
     /// short ([`Shader::thread_limited`]).
     #[cfg(windows)]
@@ -137,6 +140,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     .windows(crate::ambient::PROGRAM.len())
                     .any(|w| w == crate::ambient::PROGRAM),
                 #[cfg(windows)]
+                idle_without_rays: idle_without_rays(bytes),
+                #[cfg(windows)]
                 thread_limited: false,
                 #[cfg(windows)]
                 limited_twin: OnceLock::new(),
@@ -166,6 +171,9 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        if self.idle_without_rays {
+            return None;
+        }
         self.translated
             .get_or_init(|| {
                 let done = translate(&self.container, self.thread_limited);
@@ -222,6 +230,7 @@ impl Shader {
                     group: OnceLock::new(),
                     walks: OnceLock::new(),
                     resolves_light: self.resolves_light,
+                    idle_without_rays: self.idle_without_rays,
                 })
             })
             .clone()
@@ -241,6 +250,21 @@ impl Shader {
             })
         })
     }
+}
+
+/// Whether a container's program only makes sense with the title's rays,
+/// which do not run (`VICTORY_RAYS` has them run, and it with them): the
+/// program that tells the screen probes which rays to trace.
+/// shortcut: left out. The AMD driver never ended its pipeline until the
+/// clean-up passes shortened it; once it ran, with no rays behind it, the
+/// whole picture lost light, shadows and reflections (run opt31b against
+/// sans39, 2026-11-25).
+#[cfg(windows)]
+fn idle_without_rays(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_ScreenProbes_ActivateRays";
+    let rays = std::env::var_os("VICTORY_RAYS").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+    !rays && container.windows(NAME.len()).any(|w| w == NAME)
 }
 
 #[cfg(windows)]
