@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -80,6 +80,82 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// Stand-in gamepad of keyboard and mouse together (`VICTORY_MOUSE=1`).
+/// Left stick: W/A/S/D. Right stick: the mouse ([`Look`]). Triggers:
+/// right mouse button (left) and left mouse button (right); Z is left
+/// trigger too. Caps Lock switches to driving (W/S triggers, Space handbrake).
+const MOUSE_BUTTONS: [(u8, u32); 22] = [
+    (0x1B, MENU), // Esc
+    (b'P', MENU),
+    (b'V', VIEW),
+    (0x0D, A), // Enter
+    (0xA0, A), // left Shift
+    (0x08, B), // Backspace
+    (b'R', B),
+    (SPACE, X),
+    (b'X', X),
+    (b'F', Y),
+    (b'Y', Y),
+    (0x26, UP), // arrows
+    (0x28, DOWN),
+    (0x25, LEFT),
+    (0x27, RIGHT),
+    (b'E', RIGHT),
+    (0x09, LEFT_SHOULDER), // Tab
+    (b'Q', RIGHT_SHOULDER),
+    (0xA2, LEFT_STICK), // left Ctrl
+    (b'C', RIGHT_STICK),
+    (b'G', LEFT_STICK),
+    (b'H', RIGHT_STICK),
+];
+const SPACE: u8 = 0x20;
+
+/// What the mouse adds to the stand-in pad.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Pointer {
+    /// The mouse is part of the pad: the keys use [`MOUSE_BUTTONS`].
+    on: bool,
+    right_x: f32,
+    right_y: f32,
+    /// Left and right mouse buttons.
+    fire: bool,
+    aim: bool,
+    /// Driving key layout active.
+    drive: bool,
+}
+
+/// Mouse travel paid out smoothly as right-stick deflection over 45 ms.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Look {
+    x: f32,
+    y: f32,
+}
+
+impl Look {
+    const LAG: f32 = 0.045;
+    const KEPT: f32 = 0.25;
+
+    fn turn(&mut self, (dx, dy): (f32, f32), dt: f32, speed: f32, dead: f32) -> (f32, f32) {
+        let axis = |kept: &mut f32, moved: f32| {
+            *kept = (*kept + moved).clamp(-speed * Self::KEPT, speed * Self::KEPT);
+            let stick = (*kept / (speed * Self::LAG)).clamp(-1.0, 1.0);
+            *kept -= stick * speed * dt.min(Self::LAG);
+            if stick.abs() < 0.004 {
+                0.0
+            } else {
+                stick.signum() * (dead + (1.0 - dead) * stick.abs())
+            }
+        };
+        (axis(&mut self.x, dx), -axis(&mut self.y, dy))
+    }
+}
+
+/// Whether the mouse is held for the camera right now (`lifecycle` hides cursor).
+pub(crate) fn mouse_held() -> bool {
+    MOUSE_HELD.load(Ordering::Relaxed)
+}
+static MOUSE_HELD: AtomicBool = AtomicBool::new(false);
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -111,68 +187,97 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// The mouse as part of the stand-in pad; nothing unless the host has one.
+    fn pointer(&mut self) -> Pointer {
+        Pointer::default()
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
+fn bench_auto_a_bits() -> u32 {
+    static AUTO_A: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+    let start = AUTO_A.get_or_init(|| {
+        (std::env::var("VICTORY_BENCH_AUTO_A").as_deref() == Ok("1"))
+            .then(std::time::Instant::now)
+    });
+    let Some(t0) = start else {
+        return 0;
+    };
+    let ms = t0.elapsed().as_millis();
+    let mut buttons = 0;
+    if ms < 48_000 {
+        if (ms % 3_500) < 150 {
+            buttons |= A;
+        }
+    } else if ms < 60_000 {
+        let phase = (ms - 48_000) % 4_000;
+        if phase < 180 || (phase >= 580 && phase < 760) {
+            buttons |= DOWN;
+        } else if phase >= 1_160 && phase < 1_340 {
+            buttons |= A;
+        }
+    } else if ms < 75_000 {
+        let phase = (ms - 60_000) % 5_000;
+        if phase < 180 || (phase >= 500 && phase < 680) {
+            buttons |= UP;
+        } else if (phase >= 1_000 && phase < 1_180)
+            || (phase >= 2_000 && phase < 2_180)
+            || (phase >= 3_000 && phase < 3_180)
+        {
+            buttons |= A;
+        } else if (phase >= 1_500 && phase < 1_680) || (phase >= 2_500 && phase < 2_680) {
+            buttons |= DOWN;
+        }
+    } else if ms < 140_000 && (ms % 3_500) < 150 {
+        buttons |= A;
+    }
+    buttons
+}
+
+fn fallback(keys: &[KeyState], pointer: Pointer) -> PadState {
+    let on = |vk: u8| -> f32 {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
         } else {
             0.0
         }
     };
-    let mut buttons = FALLBACK_BUTTONS
-        .iter()
-        .filter(|(vk, _)| on(*vk) != 0.0)
-        .fold(0, |all, (_, bit)| all | bit);
-    // Opt-in benchmark helper: pulse Xbox `A` (0x4) for 150 ms every 4s during the
-    // first 45s so headless/unfocused runs advance past the Start Menu.
-    static AUTO_A: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
-    let start = AUTO_A.get_or_init(|| {
-        (std::env::var("VICTORY_BENCH_AUTO_A").as_deref() == Ok("1"))
-            .then(std::time::Instant::now)
-    });
-    if let Some(t0) = start {
-        let ms = t0.elapsed().as_millis();
-        if ms < 48_000 {
-            if (ms % 3_500) < 150 {
-                buttons |= A;
-            }
-        } else if ms < 60_000 {
-            let phase = (ms - 48_000) % 4_000;
-            if phase < 180 || (phase >= 580 && phase < 760) {
-                buttons |= DOWN;
-            } else if phase >= 1_160 && phase < 1_340 {
-                buttons |= A;
-            }
-        } else if ms < 75_000 {
-            let phase = (ms - 60_000) % 5_000;
-            if phase < 180 || (phase >= 500 && phase < 680) {
-                buttons |= UP;
-            } else if (phase >= 1_000 && phase < 1_180)
-                || (phase >= 2_000 && phase < 2_180)
-                || (phase >= 3_000 && phase < 3_180)
-            {
-                buttons |= A;
-            } else if (phase >= 1_500 && phase < 1_680) || (phase >= 2_500 && phase < 2_680) {
-                buttons |= DOWN;
-            }
-        } else if ms < 140_000 {
-            if (ms % 3_500) < 150 {
-                buttons |= A;
-            }
-        }
+    let auto = bench_auto_a_bits();
+    if !pointer.on {
+        let buttons = FALLBACK_BUTTONS
+            .iter()
+            .filter(|(vk, _)| on(*vk) != 0.0)
+            .fold(auto, |all, (_, bit)| all | bit);
+        return PadState {
+            buttons,
+            left_trigger: on(b'Z'),
+            right_trigger: on(b'C'),
+            left_x: on(b'D') - on(b'A'),
+            left_y: on(b'W') - on(b'S'),
+            right_x: on(b'L') - on(b'J'),
+            right_y: on(b'I') - on(b'K'),
+        };
     }
+    let held = |held: bool| -> f32 { if held { 1.0 } else { 0.0 } };
+    let drive = pointer.drive;
+    let (walk, gas, brake) = if drive {
+        (0.0, on(b'W'), on(b'S'))
+    } else {
+        (on(b'W') - on(b'S'), 0.0, 0.0)
+    };
+    let handbrake = auto | if drive && on(SPACE) != 0.0 { RIGHT_SHOULDER } else { 0 };
     PadState {
-        buttons,
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        buttons: MOUSE_BUTTONS
+            .iter()
+            .filter(|(vk, _)| on(*vk) != 0.0 && !(drive && *vk == SPACE))
+            .fold(handbrake, |all, (_, bit)| all | bit),
+        left_trigger: on(b'Z').max(held(pointer.aim)).max(brake),
+        right_trigger: held(pointer.fire).max(gas),
         left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        left_y: walk,
+        right_x: pointer.right_x,
+        right_y: pointer.right_y,
     }
 }
 
@@ -440,12 +545,12 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, pointer) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.pointer())
         };
-        let events = self.state().poll(&self.devices, pads, keys);
+        let events = self.state().poll(&self.devices, pads, keys, pointer);
         self.deliver(events);
     }
 
@@ -490,6 +595,7 @@ impl State {
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        pointer: Pointer,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -497,7 +603,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, pointer)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1123,11 +1229,124 @@ mod host {
         XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
         XInputSetState,
     };
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        ClipCursor, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+        SetCursorPos,
     };
 
     use super::*;
+
+    /// `VICTORY_MOUSE=1`: the mouse turns the camera, its buttons are the
+    /// triggers and the keys use [`MOUSE_BUTTONS`] (off by default).
+    fn mouse_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_MOUSE").is_some_and(|v| v == "1"))
+    }
+
+    fn mouse_set() -> (f32, f32) {
+        static SET: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+        *SET.get_or_init(|| {
+            let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok());
+            (
+                number("VICTORY_MOUSE_SPEED").filter(|v| *v >= 100.0).unwrap_or(1400.0),
+                number("VICTORY_MOUSE_DEAD").filter(|v| (0.0..0.9).contains(v)).unwrap_or(0.12),
+            )
+        })
+    }
+
+    #[derive(Default)]
+    struct Mouse {
+        look: Look,
+        held: Option<(usize, Instant)>,
+        free: bool,
+        drive: bool,
+        was: (bool, bool),
+    }
+
+    const CAPS_LOCK: i32 = 0x14;
+    const F8: i32 = 0x77;
+
+    fn ours() -> Option<HWND> {
+        let mut process = 0;
+        // SAFETY: plain queries; a null window gives process 0.
+        unsafe {
+            let window = GetForegroundWindow();
+            GetWindowThreadProcessId(window, &mut process);
+            (process == GetCurrentProcessId() && !window.is_null()).then_some(window)
+        }
+    }
+
+    impl Mouse {
+        fn let_go(&mut self) {
+            if self.held.take().is_some() {
+                // SAFETY: lifts the limit this process set.
+                unsafe { ClipCursor(std::ptr::null()) };
+                MOUSE_HELD.store(false, Ordering::Relaxed);
+                self.look = Look::default();
+            }
+        }
+
+        fn poll(&mut self) -> Pointer {
+            // SAFETY: plain queries.
+            let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+            let Some(window) = ours() else {
+                self.let_go();
+                self.was = (false, false);
+                return Pointer { on: true, drive: self.drive, ..Default::default() };
+            };
+            let now = (down(CAPS_LOCK), down(F8));
+            if now.0 && !self.was.0 {
+                self.drive = !self.drive;
+                tracing::info!(driving = self.drive, "keys: Caps Lock switched the layout");
+            }
+            if now.1 && !self.was.1 {
+                self.free = !self.free;
+                tracing::info!(free = self.free, "mouse: F8");
+            }
+            self.was = now;
+            let mut rect = RECT::default();
+            // SAFETY: room for the rectangle; a window of ours.
+            if self.free || unsafe { GetWindowRect(window, &mut rect) } == 0 {
+                self.let_go();
+                return Pointer { on: true, drive: self.drive, ..Default::default() };
+            }
+            let inset = 48_i32.min((rect.right - rect.left) / 4).min((rect.bottom - rect.top) / 4);
+            let inner = RECT {
+                left: rect.left + inset,
+                top: rect.top + inset,
+                right: rect.right - inset,
+                bottom: rect.bottom - inset,
+            };
+            let centre = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+            let mut at = POINT::default();
+            let time = Instant::now();
+            // SAFETY: room for the point; our own limit and position.
+            let moved = unsafe {
+                let read = GetCursorPos(&mut at) != 0;
+                ClipCursor(&inner);
+                SetCursorPos(centre.x, centre.y);
+                read
+            };
+            let (speed, dead) = mouse_set();
+            let stick = match self.held.replace((window as usize, time)) {
+                Some((was, then)) if was == window as usize && moved => {
+                    let travel = ((at.x - centre.x) as f32, (at.y - centre.y) as f32);
+                    self.look.turn(travel, (time - then).as_secs_f32(), speed, dead)
+                }
+                _ => (0.0, 0.0),
+            };
+            MOUSE_HELD.store(true, Ordering::Relaxed);
+            Pointer {
+                on: true,
+                right_x: stick.0,
+                right_y: stick.1,
+                fire: down(0x01),
+                aim: down(0x02),
+                drive: self.drive,
+            }
+        }
+    }
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
@@ -1169,6 +1388,7 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        mouse: Mouse,
     }
 
     impl Source for Host {
@@ -1198,6 +1418,14 @@ mod host {
                 }
             }
             Some(pad)
+        }
+
+        fn pointer(&mut self) -> Pointer {
+            if mouse_on() {
+                self.mouse.poll()
+            } else {
+                Pointer::default()
+            }
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1560,6 +1788,65 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    #[test]
+    fn the_mouse_is_the_right_stick_and_the_triggers() {
+        let keys = [key(b'W'), key(SPACE), key(b'L'), key(b'C'), key(b'Q')];
+        assert_eq!(
+            fallback(&keys, Pointer::default()),
+            PadState {
+                buttons: LEFT_SHOULDER,
+                left_y: 1.0,
+                right_x: 1.0,
+                right_trigger: 1.0,
+                ..Default::default()
+            }
+        );
+        let pointer = Pointer { on: true, right_x: 0.5, right_y: -0.25, fire: true, aim: true, drive: false };
+        let pad = fallback(&keys, pointer);
+        assert_eq!(
+            pad,
+            PadState {
+                buttons: X | RIGHT_STICK | RIGHT_SHOULDER,
+                left_y: 1.0,
+                left_trigger: 1.0,
+                right_trigger: 1.0,
+                right_x: 0.5,
+                right_y: -0.25,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn driving_puts_the_pedals_on_w_and_s_and_the_handbrake_on_space() {
+        let drive = Pointer { on: true, drive: true, ..Default::default() };
+        let pad = fallback(&[key(b'W'), key(b'D'), key(SPACE)], drive);
+        assert_eq!(
+            pad,
+            PadState { buttons: RIGHT_SHOULDER, right_trigger: 1.0, left_x: 1.0, ..Default::default() }
+        );
+        let pad = fallback(&[key(b'S')], drive);
+        assert_eq!(pad, PadState { left_trigger: 1.0, ..Default::default() });
+    }
+
+    #[test]
+    fn mouse_travel_arrives_whole_and_the_stick_comes_to_rest() {
+        let (speed, dt) = (1400.0, 0.008);
+        let mut look = Look::default();
+        let mut paid = 0.0;
+        let mut last = (0.0, 0.0);
+        for step in 0..200 {
+            let moved = if step < 12 { (25.0, 0.0) } else { (0.0, 0.0) };
+            last = look.turn(moved, dt, speed, 0.0);
+            assert!(last.0 >= 0.0 && last.0 <= 1.0 && last.1 == 0.0);
+            paid += last.0 * speed * dt;
+        }
+        assert!((paid - 300.0).abs() < 3.0, "{paid}");
+        assert_eq!(last, (0.0, 0.0));
+        let up = Look::default().turn((0.0, -10.0), dt, speed, 0.12);
+        assert!(up.0 == 0.0 && up.1 > 0.12 && up.1 < 0.5, "{up:?}");
     }
 
     #[test]
