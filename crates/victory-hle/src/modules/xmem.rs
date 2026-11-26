@@ -161,7 +161,10 @@ pub extern "system" fn XMemVirtualAlloc(
         at = low_guards::retry(size, || allocate(&mut parameter));
     }
     if !at.is_null() && kind & MEM_COMMIT != 0 {
-        victory_gpu::title_pages_changed(at as usize, size);
+        // Windows rounds a fixed commit's address down to a page. The
+        // caller's last byte can be in the next 64 KiB watch block.
+        let start = if base.is_null() { at } else { base };
+        victory_gpu::title_pages_changed(start as usize, size);
     }
     if base.is_null() {
         // The census keeps what the title asked for (`VICTORY_CENSUS`).
@@ -1405,7 +1408,10 @@ extern "system" fn title_virtual_alloc(
     // SAFETY: the title's own arguments, passed through.
     let at = unsafe { VirtualAlloc(base, size, kind, protect) };
     if !at.is_null() && kind & MEM_COMMIT != 0 {
-        victory_gpu::title_pages_changed(at as usize, size);
+        // Windows rounds a fixed commit's address down to a page. The
+        // caller's last byte can be in the next 64 KiB watch block.
+        let start = if base.is_null() { at } else { base };
+        victory_gpu::title_pages_changed(start as usize, size);
     }
     at
 }
