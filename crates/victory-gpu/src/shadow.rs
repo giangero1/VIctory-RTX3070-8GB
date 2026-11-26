@@ -822,7 +822,7 @@ pub(crate) fn card_dirty(host: &crate::host::Host, sent_as: u64) -> windows::cor
             let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
             // Under `dirty`'s lock: a change after this queues the copy again.
             c.queued.store(false, Ordering::Release);
-            let ranges = std::mem::take(&mut *dirty);
+            let ranges = joined(std::mem::take(&mut *dirty));
             if relay() {
                 let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                 sent.retain(|s| s.2 > fetched);
@@ -833,12 +833,16 @@ pub(crate) fn card_dirty(host: &crate::host::Host, sent_as: u64) -> windows::cor
         if let Some(reserved) = &c.reserved {
             let mut backing = reserved.lock().unwrap_or_else(|e| e.into_inner());
             match host.map_window_tiles(&mut backing, &shadow.buffer) {
-                Ok(new_tiles) => ranges.extend(new_tiles),
+                Ok(new_tiles) if !new_tiles.is_empty() => {
+                    ranges.extend(new_tiles);
+                    ranges = joined(ranges);
+                }
+                Ok(_) => {},
                 Err(error) => failure = Some(error),
             }
         }
         if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+            out.push((shadow, ranges));
         }
     }
     failure.map_or(Ok(out), Err)
@@ -846,7 +850,7 @@ pub(crate) fn card_dirty(host: &crate::host::Host, sent_as: u64) -> windows::cor
 
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    ranges.sort_unstable();
+    ranges.sort();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (from, to) in ranges {
         match out.last_mut() {
