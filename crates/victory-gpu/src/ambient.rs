@@ -386,15 +386,26 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     if (sky_on > 0.0) {
-        found = max(found, cells[2 * CELLS + 1].rgb * level * open);
+        // Use a luma-preserving floor rather than per-channel max, so cool
+        // sky/night blue does not inject into warm indoor shadows or eye scleras.
+        float3 sky_floor = cells[2 * CELLS + 1].rgb * level * open;
+        float room_luma = dot(cells[CELLS].rgb, LUMA);
+        float floor_luma = dot(sky_floor, LUMA);
+        float3 room_hue = room_luma > 1e-4 ? cells[CELLS].rgb * (floor_luma / room_luma) : sky_floor;
+        float3 target_floor = lerp(sky_floor, room_hue, saturate(room_luma / 0.1));
+        float found_luma = dot(found, LUMA);
+        if (found_luma < floor_luma) {
+            found += target_floor * (1.0 - saturate(found_luma / max(floor_luma, 1e-6)));
+        }
     }
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
+    // outdoors, not the blocks of other memory. Use luma comparison so stale
+    // single-channel color spikes (e.g. blue probe bleed) are clamped cleanly.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    light[p] = pack(max(was, found));
+    light[p] = pack(has >= dot(found, LUMA) ? was : found);
 }
 #endif
 
@@ -421,7 +432,7 @@ void keep_sky() {
     }
     float3 mean = sum / (N * N);
     float m = dot(mean, LUMA);
-    const float3 NIGHT = float3(0.6, 0.75, 1.0);
+    const float3 NIGHT = float3(0.78, 0.84, 1.0);
     float3 hue = lerp(NIGHT, lerp(float3(1.0, 1.0, 1.0), mean / max(m, 1e-6), 0.5), saturate(m / 0.05));
     cells[2 * CELLS + 1] = float4(hue * (sky_gain * pow(max(m, 0.0), sky_power) + sky_least), 1.0);
 }

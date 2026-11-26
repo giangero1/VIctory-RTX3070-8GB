@@ -598,6 +598,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
+                    super::dump_all(shaders);
                     return None;
                 }
             };
@@ -663,6 +664,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
+                    super::dump_all(shaders);
                     return None;
                 }
             };
@@ -769,6 +771,7 @@ impl HostPipeline {
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
+                super::dump_all(shaders);
                 return None;
             }
         };

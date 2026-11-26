@@ -78,6 +78,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
         Some(Some(_)) => None,
         None => Some("being made".into()),
         Some(None) => {
+            if p.shaders.iter().any(|s| s.idle_without_rays) {
+                return Some("screen probes' rays, which are off".into());
+            }
             let failed: Vec<String> = p
                 .shaders
                 .iter()

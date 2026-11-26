@@ -72,7 +72,7 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     /// Left out without rays (`VICTORY_RAYS` has them run, and it with them).
     #[cfg(windows)]
-    idle_without_rays: bool,
+    pub(crate) idle_without_rays: bool,
     /// Translated for dispatches by thread counts whose last groups are cut
     /// short ([`Shader::thread_limited`]).
     #[cfg(windows)]
@@ -259,6 +259,26 @@ impl Shader {
             })
         })
     }
+}
+
+/// Saves the shaders of a pipeline the host refused when `VICTORY_SHADER_SAVE`
+/// is set in diagnostics builds (`belobug c28201ff`).
+#[cfg(windows)]
+pub(crate) fn dump_all(shaders: &[Arc<Shader>]) {
+    #[cfg(feature = "diagnostics")]
+    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        for shader in shaders {
+            let stem = format!("{}.{}", shader.hash, shader.stage);
+            let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &shader.container);
+            if let Some(t) = shader.translated.get().and_then(|o| o.as_ref()) {
+                let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+            }
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = shaders;
 }
 
 /// Whether a container's program only makes sense with the title's rays,

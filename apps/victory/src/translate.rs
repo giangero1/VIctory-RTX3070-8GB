@@ -244,9 +244,12 @@ pub fn run(
     jobs: Option<usize>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
-    // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+    // `VICTORY_HOST_MAX_WAVE=32` / `VICTORY_HOST_WAVE=32`: translate as for a host whose waves
+    // have at most 32 lanes (as the runtime does on such a card).
+    if let Some(n) = ["VICTORY_HOST_MAX_WAVE", "VICTORY_HOST_WAVE"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok()))
+    {
         victory_shader::emit::set_host_max_wave(n);
     }
     let dll = validate.then(Validator::default_path).flatten();

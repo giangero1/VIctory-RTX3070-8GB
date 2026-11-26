@@ -180,8 +180,11 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_view_heap_limit(n);
             }
-            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+            // `VICTORY_HOST_WAVE=32` / `VICTORY_HOST_MAX_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
+            if let Some(n) = ["VICTORY_HOST_MAX_WAVE", "VICTORY_HOST_WAVE"]
+                .into_iter()
+                .find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok()))
+            {
                 victory_shader::emit::set_host_max_wave(n);
             }
             if let Some(file) = warm {
