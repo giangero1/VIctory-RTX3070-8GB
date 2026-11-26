@@ -60,6 +60,8 @@ pub mod pipeline;
 mod plaincopy;
 #[cfg(windows)]
 mod primitive;
+#[cfg(windows)]
+mod prof;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 pub mod query;

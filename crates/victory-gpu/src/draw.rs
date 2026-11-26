@@ -2625,6 +2625,7 @@ impl State {
         let threads = self.limits.map_or_else(String::new, |[a, b, c]| format!(" threads {a}x{b}x{c}"));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}{threads}"), true));
+        list.gpu_stamp("dispatch", self.pipeline, u64::from(x) * u64::from(y) * u64::from(z));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -2988,6 +2989,7 @@ impl State {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                    list.gpu_stamp("mesh", self.pipeline, u64::from(x));
                     self.mesh_scissor(list, true);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
@@ -3495,6 +3497,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            list.gpu_stamp("draw", self.pipeline, u64::from(count) * u64::from(instances));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -3598,6 +3601,7 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            list.gpu_stamp("draw", self.pipeline, u64::from(indices) * u64::from(instances));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -3966,6 +3970,14 @@ impl State {
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
+        let indirect_kind = match kind {
+            DRAW => "indirect draw",
+            INDEXED => "indirect indexed",
+            DISPATCH => "indirect dispatch",
+            MESH => "indirect mesh",
+            _ => "indirect",
+        };
+        list.gpu_stamp(indirect_kind, self.pipeline, u64::from(max));
         if kind == MESH {
             self.mesh_scissor(list, true);
         }

@@ -1628,22 +1628,26 @@ pub(crate) fn room_lately() -> bool {
     room
 }
 
+/// Default budget share (percent) up to which [`room`] admits new filled-texture
+/// host copies and [`room_lately`] keeps old descriptor views alive. Kept 2 %
+/// below [`crate::host::VRAM_EVICT_SOFT_PCT`] (80 % vs 82 %) so admission stops
+/// before [`let_go_idle`] starts full-table eviction sweeps.
+#[cfg(windows)]
+const DEFAULT_TEXTURE_ROOM_PCT: u64 = crate::host::VRAM_EVICT_SOFT_PCT - 2;
+
+#[cfg(windows)]
+fn parse_room_percent(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_TEXTURE_ROOM_PCT, |percent| percent.clamp(50, 97))
+}
+
 /// The share of the card's budget, in percent, up to which host copies of
-/// textures picked by index are made ([`room`]): 90 unless
-/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). At 90 about a
-/// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
-/// textures wait (runs 170-174); the card copies of title buffers from
-/// 1 MiB up take 449 MB more of the card than before (941 against 492),
-/// and 94 gives the textures about that much back.
+/// textures picked by index are made ([`room`]): [`DEFAULT_TEXTURE_ROOM_PCT`]
+/// (80) unless `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97).
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
-    })
+    *PERCENT.get_or_init(|| parse_room_percent(std::env::var("VICTORY_TEXTURE_ROOM_PERCENT").ok().as_deref()))
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -1902,6 +1906,28 @@ fn sweeping() -> bool {
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
+#[cfg(windows)]
+const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 2_000;
+
+#[cfg(windows)]
+fn encode_pressure_backoff(until_ms: u64, idle_ms: u64) -> u64 {
+    (until_ms << 16) | idle_ms.min(u16::MAX as u64)
+}
+
+/// Returns `true` when a `most != u64::MAX` full-table scan recently freed
+/// zero textures at the same or stricter `idle_ms` tier and its short cooldown
+/// has not expired yet. Escalating pressure (smaller `idle_ms`) always runs
+/// immediately.
+#[cfg(windows)]
+fn skip_empty_pressure_sweep(state: u64, now_ms: u64, idle_ms: u64) -> bool {
+    if state == 0 {
+        return false;
+    }
+    let until_ms = state >> 16;
+    let prev_idle_ms = state & 0xffff;
+    now_ms < until_ms && idle_ms >= prev_idle_ms
+}
+
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
@@ -1911,7 +1937,25 @@ pub(crate) fn let_go_idle() {
     if !sweeping() {
         return;
     }
-    let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP
+        .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    let (idle_ms, most) = match memory {
+        Some([budget, used, ..]) if keep => {
+            let used = used + crate::shadow::card_room_kept() + targets_room_kept();
+            crate::host::vram_keep(budget, used)
+        }
+        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+    };
+    static EMPTY_BACKOFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if most != u64::MAX {
+        if skip_empty_pressure_sweep(EMPTY_BACKOFF.load(Relaxed), crate::host::now_ms(), idle_ms) {
+            return;
+        }
+    } else {
+        EMPTY_BACKOFF.store(0, Relaxed);
+    }
     // What the title unmapped since the last sweep ([`note_unmapped`]): a
     // placed texture filled from there has lost its source and goes now
     // rather than after the idle time.
@@ -1920,7 +1964,27 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
-    for &at in all.iter() {
+    let mut by_age: Vec<(u64, usize)> = Vec::new();
+    if most != u64::MAX {
+        for &at in all.iter() {
+            // SAFETY: as below.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                by_age.push((used & 0xffff_ffff, at));
+            }
+        }
+        by_age.sort_unstable_by_key(|&(ms, _)| ms);
+    }
+    let list: Vec<usize> = if most == u64::MAX {
+        all.iter().copied().collect()
+    } else {
+        by_age.into_iter().map(|(_, at)| at).collect()
+    };
+    for at in list {
+        if bytes >= most {
+            break;
+        }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -1968,6 +2032,18 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire(host);
         }
+    }
+    drop(all);
+    if most != u64::MAX {
+        let next = if went == 0 {
+            encode_pressure_backoff(
+                crate::host::now_ms().saturating_add(EMPTY_PRESSURE_SWEEP_COOLDOWN_MS),
+                idle_ms,
+            )
+        } else {
+            0
+        };
+        EMPTY_BACKOFF.store(next, Relaxed);
     }
     if went > 0 {
         crate::host::trail(|| {
@@ -3252,6 +3328,26 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn texture_room_stays_below_soft_eviction_and_backoff_respects_escalation() {
+        assert_eq!(DEFAULT_TEXTURE_ROOM_PCT, 80);
+        assert!(DEFAULT_TEXTURE_ROOM_PCT < crate::host::VRAM_EVICT_SOFT_PCT);
+        assert_eq!(parse_room_percent(None), DEFAULT_TEXTURE_ROOM_PCT);
+        assert_eq!(parse_room_percent(Some(" 94 ")), 94);
+        assert_eq!(parse_room_percent(Some("10")), 50);
+        assert_eq!(parse_room_percent(Some("99")), 97);
+        assert_eq!(parse_room_percent(Some("auto")), DEFAULT_TEXTURE_ROOM_PCT);
+
+        let state = encode_pressure_backoff(3_000, 5_000);
+        assert!(skip_empty_pressure_sweep(state, 1_500, 5_000));
+        // Escalating pressure (>= 90%, 1,500 ms window) bypasses cooldown immediately.
+        assert!(!skip_empty_pressure_sweep(state, 1_500, 1_500));
+        // Expired cooldown runs again.
+        assert!(!skip_empty_pressure_sweep(state, 3_000, 5_000));
+        assert!(!skip_empty_pressure_sweep(0, 1_500, 5_000));
+    }
 
     /// Views of a host copy without its largest level keep their texels:
     /// a view of title level 0 alone shows host level 0 (title level 1),

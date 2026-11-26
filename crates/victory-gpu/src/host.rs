@@ -121,6 +121,55 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Soft VRAM usage watermark (percent of DXGI local budget) at which
+/// [`vram_keep`] begins evicting idle filled-texture host copies.
+/// [`crate::resource`] stops proactive queue uploads below this line so
+/// upload admission and eviction do not oscillate.
+pub(crate) const VRAM_EVICT_SOFT_PCT: u64 = 82;
+pub(crate) const VRAM_EVICT_HARD_PCT: u64 = 90;
+const VRAM_TARGET_SOFT_PCT: u64 = 78;
+const VRAM_TARGET_HARD_PCT: u64 = 74;
+
+/// How long host copies of textures the title fills must have been idle to
+/// be let go, in milliseconds, and how many bytes of them go at most (the
+/// longest idle first): none but those of ten minutes while what is in use
+/// of the card (`used`: without what our own blocks have free, with what is
+/// kept free for others) is under 82 % of its budget, else enough to come
+/// down to 78 % (or 74 % from 90 % on). `VICTORY_TEXTURE_KEEP=0`:
+/// [`vram_idle_ms`]' older rule, all that are idle.
+pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    const IDLE_MS: u64 = 5_000;
+    const SHORT_MS: u64 = 1_500;
+    if budget == 0 {
+        return (IDLE_MS, u64::MAX);
+    }
+    let share = |percent: u64| budget / 100 * percent;
+    if used < share(VRAM_EVICT_SOFT_PCT) {
+        (KEPT_MS, u64::MAX)
+    } else if used < share(VRAM_EVICT_HARD_PCT) {
+        (IDLE_MS, used - share(VRAM_TARGET_SOFT_PCT))
+    } else {
+        (SHORT_MS, used - share(VRAM_TARGET_HARD_PCT))
+    }
+}
+
+/// (Neptune) `VICTORY_VRAM_IDLE_MS=<normal>,<moderate>,<high>`: other times than `usual`.
+fn vram_idle_times(usual: [u64; 3]) -> [u64; 3] {
+    static TIMES: OnceLock<[u64; 3]> = OnceLock::new();
+    *TIMES.get_or_init(|| {
+        let mut times = usual;
+        if let Ok(v) = std::env::var("VICTORY_VRAM_IDLE_MS") {
+            for (to, part) in times.iter_mut().zip(v.split(',')) {
+                if let Ok(ms) = part.trim().parse::<u64>() {
+                    *to = ms.max(usual[2]);
+                }
+            }
+        }
+        times
+    })
+}
+
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
@@ -135,12 +184,13 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
+    let [normal, moderate, high] = vram_idle_times([NORMAL_MS, MODERATE_MS, HIGH_MS]);
     if used_pct >= 85 {
-        HIGH_MS
+        high
     } else if used_pct >= 75 {
-        MODERATE_MS
+        moderate
     } else {
-        NORMAL_MS
+        normal
     }
 }
 
@@ -1250,6 +1300,8 @@ pub(crate) struct HostList {
     /// the line its recording began at, or zeros.
     #[cfg(feature = "diagnostics")]
     pub(crate) shot_mark: Mutex<(u32, u32)>,
+    /// With `VICTORY_GPU_TIME` ([`crate::prof`]): this list's stamps.
+    prof: Mutex<crate::prof::ListProf>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4870,6 +4922,7 @@ impl Host {
                 shot_block: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 shot_mark: Mutex::default(),
+                prof: Mutex::default(),
             })
         }
     }
@@ -7365,9 +7418,98 @@ impl HostList {
         times
     }
 
+    /// With `VICTORY_GPU_TIME` ([`crate::prof`]): a timestamp before a pass,
+    /// with its kind, pipeline and count `n`.
+    pub(crate) fn gpu_stamp(&self, kind: &'static str, pipeline: usize, n: u64) {
+        if !crate::prof::on() {
+            return;
+        }
+        let mut p = self.prof.lock().unwrap_or_else(|e| e.into_inner());
+        if !p.decided {
+            p.decided = true;
+            p.frame = crate::frame::current();
+            p.sampled = crate::prof::sampled(p.frame);
+            if p.sampled && p.heap.is_none() {
+                p.heap = host().and_then(|h| crate::prof::make(&h.device));
+            }
+            p.sampled &= p.heap.is_some();
+        }
+        if !p.sampled {
+            return;
+        }
+        if p.keys.len() as u32 >= crate::prof::CAP - 1 {
+            crate::prof::OVER.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let name = if pipeline != 0 {
+            crate::pipeline::hashes_of(pipeline as crate::object::This)
+        } else {
+            String::new()
+        };
+        let at = p.keys.len() as u32;
+        if let Some((heap, _)) = &p.heap {
+            // SAFETY: an open list and our query heap.
+            unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        }
+        p.keys.push(crate::prof::Key { kind, name, n });
+    }
+
+    /// With `VICTORY_GPU_TIME`, at close: the last stamp and the resolve.
+    fn gpu_resolve(&self) {
+        if !crate::prof::on() {
+            return;
+        }
+        let mut p = self.prof.lock().unwrap_or_else(|e| e.into_inner());
+        let count = p.keys.len() as u32;
+        if !p.sampled || count == 0 {
+            return;
+        }
+        if let Some((heap, back)) = &p.heap {
+            // SAFETY: an open list, our heap and read-back buffer.
+            unsafe {
+                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+            }
+            p.resolved = count + 1;
+        }
+    }
+
+    /// With `VICTORY_GPU_TIME`, at reset (the list has run): reads the stamps.
+    fn gpu_land(&self) {
+        if !crate::prof::on() {
+            return;
+        }
+        let mut p = self.prof.lock().unwrap_or_else(|e| e.into_inner());
+        let (n, frame) = (p.resolved as usize, p.frame);
+        if let (true, Some((_, back))) = (n > 1, &p.heap) {
+            let mut data = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: n * 8 };
+            // SAFETY: a read-back buffer the finished list resolved into.
+            let stamps: Option<Vec<u64>> = unsafe {
+                back.Map(0, Some(&range), Some(&mut data)).ok().map(|()| {
+                    let s = std::slice::from_raw_parts(data.cast::<u64>(), n).to_vec();
+                    back.Unmap(0, None);
+                    s
+                })
+            };
+            if let Some(stamps) = stamps {
+                // SAFETY: a plain query.
+                let frequency = host().map_or(1, |h| unsafe { h.queue.GetTimestampFrequency() }.unwrap_or(1));
+                crate::prof::land(frame, frequency, &p.keys, &stamps);
+            }
+        }
+        p.decided = false;
+        p.keys.clear();
+        p.resolved = 0;
+    }
+
     pub(crate) fn close(&self) {
+        if crate::prof::on() && !self.prof.lock().unwrap_or_else(|e| e.into_inner()).keys.is_empty() {
+            self.gpu_stamp("list tail: twin and texture copies", 0, 0);
+        }
         self.twins_to_depth();
         self.textures_back();
+        self.gpu_resolve();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
@@ -7430,6 +7572,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        self.gpu_land();
         self.changed_something();
         self.deferred().clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9983,6 +10126,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ),
             ]);
+            copy.gpu_stamp("present copy", 0, 0);
             list.CopyResource(&back, texture);
             // The frame rate, into the corner of what is shown (not of the
             // title's own frame, which the lines below read back).
@@ -10018,6 +10162,7 @@ impl Host {
                     barriers.push(transition(plane, was, readable));
                 }
                 list.ResourceBarrier(&barriers);
+                copy.gpu_stamp("present ui compose", 0, 0);
                 drawn = crate::over::record(
                     &self.device,
                     list,
@@ -10783,6 +10928,33 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn textures_are_kept_while_the_card_has_room() {
+        use super::{VRAM_EVICT_HARD_PCT, VRAM_EVICT_SOFT_PCT, vram_keep};
+        let gib = 1 << 30;
+        assert_eq!(
+            vram_keep(100 * gib, (VRAM_EVICT_SOFT_PCT - 1) * gib),
+            (600_000, u64::MAX)
+        );
+        // Soft pressure (82%..90%): evict down to 78%.
+        assert_eq!(vram_keep(100 * gib, 82 * gib), (5_000, 4 * gib));
+        assert_eq!(vram_keep(100 * gib, 85 * gib), (5_000, 7 * gib));
+        assert_eq!(vram_keep(100 * gib, 89 * gib), (5_000, 11 * gib));
+        // Hard pressure (>= 90%): shorter idle window and deeper target (74%),
+        // strictly monotonic across the 89% -> 90% boundary.
+        assert_eq!(vram_keep(100 * gib, VRAM_EVICT_HARD_PCT * gib), (1_500, 16 * gib));
+        assert_eq!(vram_keep(100 * gib, 95 * gib), (1_500, 21 * gib));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 46 * gib));
+        let mut prev = (u64::MAX, 0);
+        for pct in VRAM_EVICT_SOFT_PCT..=120 {
+            let (ms, bytes) = vram_keep(100 * gib, pct * gib);
+            assert!(ms <= prev.0, "idle_ms increased at {pct}%: {ms} > {}", prev.0);
+            assert!(bytes >= prev.1, "evict bytes decreased at {pct}%: {bytes} < {}", prev.1);
+            prev = (ms, bytes);
+        }
+        assert_eq!(vram_keep(0, 7), (5_000, u64::MAX));
     }
 
     #[test]

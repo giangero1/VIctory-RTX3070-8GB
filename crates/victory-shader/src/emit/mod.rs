@@ -158,6 +158,27 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+thread_local! {
+    /// The loop limit of the translation running on this thread, if its
+    /// caller named one ([`with_loop_limit`]).
+    static LIMIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` (a translation) with every loop of it stopped after `limit`
+/// iterations per entry, whatever the stage, where `limit` is given; else
+/// with [`loop_limit`]'s. The caller keys its cache of translations on it.
+pub fn with_loop_limit<R>(limit: Option<u32>, f: impl FnOnce() -> R) -> R {
+    let was = LIMIT_HERE.with(|l| l.replace(limit));
+    let out = f();
+    LIMIT_HERE.with(|l| l.set(was));
+    out
+}
+
+/// The loop limit the translation on this thread uses ([`with_loop_limit`]).
+pub(crate) fn loop_limit_here() -> u32 {
+    LIMIT_HERE.with(std::cell::Cell::get).unwrap_or_else(loop_limit)
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never
@@ -2984,5 +3005,23 @@ mod barycentric_tests {
         let rows: Vec<(&str, u32, Option<u32>)> = out.iter().map(|e| (e.name.as_str(), e.index, e.row)).collect();
         assert_eq!(rows, [("SV_Position", 0, Some(0)), ("TEXCOORD", 1, Some(2))]);
         validate(&shader);
+    }
+
+    /// A loop limit named for one translation holds on its thread for that
+    /// translation only, and comes back to the stage limits after it.
+    #[test]
+    fn a_named_loop_limit_holds_for_its_translation_only() {
+        let normal = crate::emit::loop_limit_here();
+        assert_eq!(crate::emit::with_loop_limit(Some(512), crate::emit::loop_limit_here), 512);
+        assert_eq!(crate::emit::with_loop_limit(None, crate::emit::loop_limit_here), normal);
+        assert_eq!(
+            crate::emit::with_loop_limit(Some(7), || crate::emit::with_loop_limit(Some(9), crate::emit::loop_limit_here)),
+            9
+        );
+        assert_eq!(crate::emit::loop_limit_here(), normal);
+        // Another thread is not told.
+        crate::emit::with_loop_limit(Some(33), || {
+            assert_eq!(std::thread::spawn(crate::emit::loop_limit_here).join().unwrap(), normal);
+        });
     }
 }
