@@ -96,6 +96,10 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Frames begun by the title so far (`frame::current`).
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
 #[cfg(windows)]
 pub use census::title_memory_reserved;
 #[cfg(windows)]

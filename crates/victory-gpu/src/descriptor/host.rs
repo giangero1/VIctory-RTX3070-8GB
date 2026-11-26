@@ -319,6 +319,8 @@ impl Made {
     }
 }
 
+const KEPT_PIECES: usize = 64;
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -340,7 +342,9 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Mutex<Vec<Option<ID3D12Resource>>>,
+    /// Sharded across `KEPT_PIECES` locks so parallel recording threads do
+    /// not contend on one mutex (upstream `VICTORY_HEAP_LOCKS`).
+    kept: [Mutex<Vec<Option<ID3D12Resource>>>; KEPT_PIECES],
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1487,6 +1491,7 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let total_slots = (count + extra) as usize;
         let h = HostHeap {
             heap,
             cpu,
@@ -1496,7 +1501,7 @@ impl HostHeap {
             sampler,
             made: Made::new(count as usize),
             copied: std::sync::OnceLock::new(),
-            kept: Mutex::new(vec![None; (count + extra) as usize]),
+            kept: std::array::from_fn(|p| Mutex::new(vec![None; (total_slots + KEPT_PIECES - 1 - p) / KEPT_PIECES])),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2141,11 +2146,10 @@ impl HostHeap {
         }
         let _made = self.made.lock(index);
         self.made.get(index) == Some(key)
-            && self
-                .kept
+            && self.kept[(index as usize) % KEPT_PIECES]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(index as usize)
+                .get((index as usize) / KEPT_PIECES)
                 .is_some_and(Option::is_some)
     }
 
@@ -2276,11 +2280,10 @@ impl HostHeap {
         {
             return false;
         }
-        if self
-            .kept
+        if self.kept[(index as usize) % KEPT_PIECES]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(index as usize)
+            .get((index as usize) / KEPT_PIECES)
             .is_none_or(|k| k.is_none())
         {
             return false;
@@ -2695,11 +2698,24 @@ impl HostHeap {
             at.store(0, std::sync::atomic::Ordering::Relaxed);
             STALE_KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = kept.get_mut(index as usize) {
-            // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = std::mem::replace(slot, resource) {
+        let (old, lean) = {
+            let mut kept = self.kept[(index as usize) % KEPT_PIECES]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match kept.get_mut((index as usize) / KEPT_PIECES) {
+                Some(slot) => {
+                    let lean = slot
+                        .as_ref()
+                        .is_some_and(|old| crate::host::slot_rewritten(old, resource.as_ref()));
+                    (std::mem::replace(slot, resource), lean)
+                }
+                None => (None, false),
+            }
+        };
+        if let Some(old) = old {
+            if lean {
+                drop(old);
+            } else {
                 crate::host::retire(old);
             }
         }
@@ -3113,19 +3129,28 @@ impl HostHeap {
     /// resource (diagnostics).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let shown = kept.get(index as usize)?.as_ref()?;
+        let kept = self.kept[(index as usize) % KEPT_PIECES]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let shown = kept.get((index as usize) / KEPT_PIECES)?.as_ref()?;
         Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
     }
 
     /// Check cached buffer bindings against a consistent snapshot of the
     /// record generations and host resources.
     pub(crate) fn matching_buffer_slots(&self) -> impl Fn(u32, u64, &ID3D12Resource) -> bool + '_ {
-        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let kept: Vec<_> = self
+            .kept
+            .iter()
+            .map(|k| k.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         move |index, key, buffer| {
             key != 0
                 && self.made.get(index) == Some(key)
-                && kept.get(index as usize).and_then(Option::as_ref) == Some(buffer)
+                && kept[(index as usize) % KEPT_PIECES]
+                    .get((index as usize) / KEPT_PIECES)
+                    .and_then(Option::as_ref)
+                    == Some(buffer)
         }
     }
 
@@ -5437,7 +5462,7 @@ mod own_copy_tests {
         super::super::create_placed_uav(std::ptr::null(), &vol_res, &vol_uav, slot_handle);
         assert!(heap.mirror(0, slot_handle, false).is_some());
         {
-            let kept = heap.kept.lock().unwrap();
+            let kept = heap.kept[0].lock().unwrap();
             let tex = kept[0].as_ref().expect("3D placed UAV must mirror immediately");
             // SAFETY: live D3D12 resource.
             let d = unsafe { tex.GetDesc() };

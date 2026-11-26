@@ -1540,6 +1540,56 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(p);
         }
+/// Whether stages of one draw share dynamic descriptor tables (`VICTORY_TABLE_STAGES=1`, off by default).
+fn table_stages() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_TABLE_STAGES").as_deref() {
+        Ok("1") => 1,
+        Ok("alt") => 2,
+        Ok("alt40") => 3,
+        _ => 0,
+    }) {
+        0 => false,
+        1 => true,
+        mode => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let period = if mode == 3 { 40 } else { 20 };
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / period) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+                tracing::info!("VICTORY_TABLE_STAGES=alt: {}", if on { "ON" } else { "off" });
+            }
+            on
+        }
+    }
+}
+
+/// Per root table the stages of `p` read: `(slot, with_constants, all)`.
+fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
+    let mut spans: Vec<(u8, u32, u32)> = Vec::new();
+    for stage in &p.stages {
+        let t = stage.translated();
+        let mut constant = [false; 256];
+        for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
+            constant[usize::from(u.slot)] = true;
+        }
+        for u in t.used.iter().filter(|u| u.root == RootType::Table) {
+            let n = u.table_offset_dwords / 8 + 1;
+            let with = if constant[usize::from(u.slot)] { n } else { 0 };
+            match spans.iter_mut().find(|s| s.0 == u.slot) {
+                Some(s) => {
+                    s.1 = s.1.max(with);
+                    s.2 = s.2.max(n);
+                }
+                None => spans.push((u.slot, with, n)),
+            }
+        }
+    }
+    spans
+}
+
+        let spans = if table_stages() { stage_spans(p) } else { Vec::new() };
+        let mut staged: Vec<(u64, u32)> = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -1552,6 +1602,8 @@ impl State {
                 &t.used_written,
                 t.write_unknown,
                 compute,
+                &spans,
+                &mut staged,
             );
             BINDING_WRITES.set(t.stores);
             STORES.set(true);
@@ -3724,6 +3776,8 @@ impl State {
         written: &[bool],
         unknown_write: bool,
         compute: bool,
+        spans: &[(u8, u32, u32)],
+        staged: &mut Vec<(u64, u32)>,
     ) {
         let writes_at = |i: usize| -> bool {
             unknown_write || written.get(i).copied().unwrap_or(true)
@@ -3811,7 +3865,7 @@ impl State {
                 .collect();
             selected.sort_unstable();
             selected.dedup();
-            let n = entries
+            let mut n = entries
                 .iter()
                 .map(|(_, u)| u.table_offset_dwords / 8)
                 .chain(selected.last().copied())
@@ -3819,6 +3873,15 @@ impl State {
                 .max()
                 .unwrap_or(0)
                 + 1;
+            n = match spans.iter().find(|s| s.0 == slot).copied() {
+                Some((_, with_constants, all)) => {
+                    let past = heap
+                        .index(table)
+                        .is_some_and(|at| u64::from(at) + u64::from(all) > u64::from(host.count()));
+                    n.max(if past { all } else { with_constants })
+                }
+                None => n,
+            };
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
                 || last.and_then(|handle| heap.index(handle)).is_none()
@@ -3837,11 +3900,22 @@ impl State {
                         .all(|(k, r)| *r == record(table, k as u32))
             });
             if let Some(&Fresh { first, .. }) = same {
+                let staged_title = staged
+                    .contains(&(table, n))
+                    .then(|| heap.index(table).filter(|at| at + n <= host.count()))
+                    .flatten();
                 for &(i, u) in entries.iter().filter(|(_, u)| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         BINDING_WRITES.set(writes_at(i));
                         readable(list, u.kind, &view);
+                        if let Some(title) = staged_title
+                            && crate::descriptor::host::is_texture_view(&view)
+                        {
+                            let k = u.table_offset_dwords / 8;
+                            host.texture_slot_tabled(title + k, true);
+                            host.mirror(title + k, handle, true);
+                        }
                     }
                 }
                 for k in selected {
@@ -3854,6 +3928,12 @@ impl State {
                     {
                         BINDING_WRITES.set(STORES.get());
                         readable(list, kind, &view);
+                        if let Some(title) = staged_title
+                            && crate::descriptor::host::is_texture_view(&view)
+                        {
+                            host.texture_slot_tabled(title + k, true);
+                            host.mirror(title + k, handle, true);
+                        }
                     }
                 }
                 made.push((slot, first * 32));
@@ -3871,6 +3951,9 @@ impl State {
             let at = self.fresh_records.len();
             self.fresh_records.extend((0..n).map(|k| record(table, k)));
             self.fresh_tables.insert(key, Fresh { table, n, at, first });
+            if !spans.is_empty() {
+                staged.push((table, n));
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
