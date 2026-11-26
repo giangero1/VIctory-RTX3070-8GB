@@ -361,6 +361,12 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    /// (Neptune) Per title slot: when its view was made stale while it showed a texture
+    /// (tenths of a second, plus one; 0: it was not, or it has been made again since), and
+    /// the slots so marked in the order they were, with that time and the view's key
+    /// ([`HostHeap::stale_kept`]).
+    stale_at: Vec<std::sync::atomic::AtomicU32>,
+    stale_line: Mutex<std::collections::VecDeque<(u32, u32, u64)>>,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -836,6 +842,48 @@ thread_local! {
     static PUBLISHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether due texture slots are served in turns, a slot looked at before
+/// and one never looked at ([`TextureQueue::due`]; on unless
+/// `VICTORY_FAIR_DUE=0`).
+fn fair_due() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAIR_DUE").is_none_or(|v| v != "0"))
+}
+
+/// (Neptune) Since the start: slots that went on showing their texture when their view was
+/// made stale ([`HostHeap::stale_kept`]), those made null at the cap (`VICTORY_STALE_KEEP_MAX_MS`),
+/// and those made again before.
+pub(crate) static STALE_KEPT: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// (Neptune) How long a slot made stale goes on showing its texture
+/// (`VICTORY_STALE_KEEP_MS`, 10,000; 0: null at once, as before).
+fn stale_keep_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_STALE_KEEP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(10_000)
+    })
+}
+
+/// How long a kept slot may wait for its replacement view before it is made null
+/// (`VICTORY_STALE_KEEP_MAX_MS`, 120,000; bounds the VRAM the old textures hold).
+/// `VICTORY_STALE_EXPIRE_NULL=1`: null after [`stale_keep_ms`], as before.
+fn stale_expire_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        if std::env::var_os("VICTORY_STALE_EXPIRE_NULL").is_some_and(|v| v == "1") {
+            return stale_keep_ms();
+        }
+        std::env::var("VICTORY_STALE_KEEP_MAX_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(120_000)
+    })
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -895,7 +943,8 @@ impl TextureQueue {
             again.truncate(max);
         }
         again.sort_unstable_by(newest_first);
-        let take = (max - again.len()).min(fresh.len());
+        let fair = fair_due();
+        let take = if fair { max.min(fresh.len()) } else { (max - again.len()).min(fresh.len()) };
         if take == 0 {
             return again;
         }
@@ -915,12 +964,30 @@ impl TextureQueue {
             oldest = &mut rest[oldest_at..];
             oldest.sort_unstable_by(|a, b| newest_first(b, a));
         }
-        again.reserve(take);
+        let mut again_order = again.into_iter();
+        let mut fresh_order = Vec::with_capacity(take);
         for (position, &entry) in newest.iter().enumerate() {
-            again.push(entry);
-            again.extend(oldest.get(position).copied());
+            fresh_order.push(entry);
+            fresh_order.extend(oldest.get(position).copied());
         }
-        again
+        if !fair {
+            let mut order: Vec<(u32, u64)> = again_order.collect();
+            order.extend(fresh_order);
+            order.truncate(max);
+            return order;
+        }
+        let mut fresh_order = fresh_order.into_iter();
+        let mut order = Vec::with_capacity(max);
+        while order.len() < max {
+            let (a, b) = (again_order.next(), fresh_order.next());
+            if a.is_none() && b.is_none() {
+                break;
+            }
+            order.extend(a);
+            order.extend(b);
+        }
+        order.truncate(max);
+        order
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -1380,6 +1447,10 @@ impl HostHeap {
                 }
                 spans
             },
+            stale_at: (0..if sampler { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            stale_line: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1603,6 +1674,9 @@ impl HostHeap {
     /// shortcut: the ranges are kept in one place for all heaps; the heap
     /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
+        if !self.sampler {
+            self.stale_expire();
+        }
         self.texture_slots_page_written(frame);
         self.slots_remapped_under(&take_texture_changes(&REMAPPED), frame)
     }
@@ -1949,14 +2023,96 @@ impl HostHeap {
         if self.made.get(index).is_none_or(|key| key == 0) {
             return false;
         }
-        self.unmake(index);
+        if !self.stale_kept(index) {
+            self.unmake(index);
+        }
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// (Neptune) Keeps slot `index` showing its current texture for a while
+    /// (`VICTORY_STALE_KEEP_MS`, capped at `VICTORY_STALE_KEEP_MAX_MS`) instead of
+    /// making it null immediately when its view is made stale or its memory goes.
+    /// Caller holds `self.made.lock(index)`.
+    fn stale_kept(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ms = stale_keep_ms();
+        let Some(at) = self.stale_at.get(index as usize) else {
+            return false;
+        };
+        let key = self.made.get(index).unwrap_or(0);
+        if ms == 0
+            || key == 0
+            || !view_at(key as u32, (key >> 32) as u32)
+                .as_ref()
+                .is_some_and(is_texture_view)
+        {
+            return false;
+        }
+        if self
+            .kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index as usize)
+            .is_none_or(|k| k.is_none())
+        {
+            return false;
+        }
+        self.made.set(index, 0);
+        let tick = (crate::host::now_ms() / 100) as u32 + 1;
+        at.store(tick, Relaxed);
+        self.stale_line
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((index, tick, key));
+        STALE_KEPT[0].fetch_add(1, Relaxed);
+        true
+    }
+
+    /// (Neptune) The slots kept past their view ([`HostHeap::stale_kept`]) whose time is up
+    /// and that were not made again: null now, as they would have been at once.
+    pub(crate) fn stale_expire(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = (crate::host::now_ms() / 100) as u32 + 1;
+        let keep = (stale_expire_ms() / 100) as u32;
+        let due: Vec<(u32, u32, u64)> = {
+            let mut line = self.stale_line.lock().unwrap_or_else(|e| e.into_inner());
+            let n = line
+                .iter()
+                .take_while(|&&(_, tick, _)| now.saturating_sub(tick) >= keep)
+                .count();
+            line.drain(..n).collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        for (index, tick, key) in due {
+            let Some(at) = self.stale_at.get(index as usize) else {
+                continue;
+            };
+            let _made = self.made.lock(index);
+            if at.compare_exchange(tick, 0, Relaxed, Relaxed).is_err() {
+                continue;
+            }
+            if self.made.get(index) != Some(0) {
+                continue;
+            }
+            match view_at(key as u32, (key >> 32) as u32) {
+                Some(view) => null_for(&view, self.cpu(index)),
+                None => null_view(self.cpu(index)),
+            }
+            self.keep(index, None);
+            STALE_KEPT[1].fetch_add(1, Relaxed);
+        }
     }
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
+        // Freed or reused: no longer one waiting for its replacement view.
+        if let Some(at) = self.stale_at.get(index as usize) {
+            at.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(key) = self.made.get(index) else {
             return;
         };
@@ -1980,7 +2136,7 @@ impl HostHeap {
                 continue;
             }
             let _made = self.made.lock(slot);
-            if self.made.get(slot) == Some(key) {
+            if self.made.get(slot) == Some(key) && !self.stale_kept(slot) {
                 self.unmake(slot);
             }
         }
@@ -2304,6 +2460,14 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        // (Neptune) Made again: no longer one kept past its view ([`HostHeap::stale_kept`]).
+        if resource.is_some()
+            && let Some(at) = self.stale_at.get(index as usize)
+            && at.load(std::sync::atomic::Ordering::Relaxed) != 0
+        {
+            at.store(0, std::sync::atomic::Ordering::Relaxed);
+            STALE_KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = kept.get_mut(index as usize) {
             // A running submission may still read the old resource through
@@ -4239,6 +4403,31 @@ mod tests {
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
     }
 
+    /// Slots looked at before and slots never looked at are served in
+    /// turns, one looked at before first: a pass that can take only some
+    /// of a backlog of slots streaming in a part at a time still reaches
+    /// the slots never looked at.
+    #[test]
+    fn the_texture_queue_serves_looked_at_and_fresh_slots_in_turns() {
+        let mut q = TextureQueue::default();
+        // Slots 100..110 looked at before (their memory not there yet).
+        for i in 0..10u32 {
+            q.written(100 + i, 1, 0, false);
+        }
+        for i in 0..10u32 {
+            let w = q.due(u64::MAX, 100).iter().find(|d| d.0 == 100 + i).unwrap().1;
+            q.later(100 + i, w, 1, 1);
+        }
+        // Slots 1..4 never looked at.
+        for i in 1..4u32 {
+            q.written(i, 2, 0, false);
+        }
+        let order: Vec<u32> = q.due(10, 6).into_iter().map(|d| d.0).collect();
+        assert_eq!(order.len(), 6);
+        assert!(order[0] >= 100, "a slot looked at before comes first: {order:?}");
+        assert_eq!(order.iter().filter(|&&i| i < 100).count(), 3, "every fresh slot is reached: {order:?}");
+    }
+
     fn due_full_sort(q: &TextureQueue, frame: u64, max: usize) -> Vec<(u32, u64)> {
         let mut again = Vec::new();
         let mut fresh = Vec::new();
@@ -4248,14 +4437,31 @@ mod tests {
         }
         again.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.2));
         fresh.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.2));
-        let mut order: Vec<_> = again.into_iter().map(|(_, index, write)| (index, write)).collect();
+        let mut fresh_order = Vec::with_capacity(fresh.len().min(max));
         let mut fresh = fresh.into_iter();
-        while order.len() < max {
+        while fresh_order.len() < max {
             let Some((_, index, write)) = fresh.next() else { break };
-            order.push((index, write));
-            if order.len() < max && let Some((_, index, write)) = fresh.next_back() {
-                order.push((index, write));
+            fresh_order.push((index, write));
+            if fresh_order.len() < max && let Some((_, index, write)) = fresh.next_back() {
+                fresh_order.push((index, write));
             }
+        }
+        if !fair_due() {
+            let mut order: Vec<_> = again.into_iter().map(|(_, index, write)| (index, write)).collect();
+            order.extend(fresh_order);
+            order.truncate(max);
+            return order;
+        }
+        let mut again_order = again.into_iter().map(|(_, index, write)| (index, write));
+        let mut fresh_order = fresh_order.into_iter();
+        let mut order = Vec::with_capacity(max);
+        while order.len() < max {
+            let (a, b) = (again_order.next(), fresh_order.next());
+            if a.is_none() && b.is_none() {
+                break;
+            }
+            order.extend(a);
+            order.extend(b);
         }
         order.truncate(max);
         order
