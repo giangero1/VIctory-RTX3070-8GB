@@ -649,7 +649,7 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 #[test]
 fn unmapped_node_pages_do_not_look_like_zero_valued_children() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(true) else { return };
+    let Ok(host) = Host::new(false).or_else(|_| Host::new(true)) else { return };
     let mapped_base = 0x40_0000;
     let structure = 0x20_0000u64;
     let _memory = Memory::at(mapped_base);

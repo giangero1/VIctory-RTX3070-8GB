@@ -1704,7 +1704,7 @@ mod tests {
     /// the console's range-checked load reads, a call a dword or
     /// (`VICTORY_SHADER_OPT` with 64) a call for every four: also where a
     /// call's four dwords lie across the view's end (the dwords out of it
-    /// are 0, the others are read). On the software adapter only: run the
+    /// are 0, the others are read). Run the
     /// test once plain and once with `VICTORY_SHADER_OPT=127`.
     #[test]
     #[cfg(windows)]
@@ -1800,8 +1800,8 @@ mod tests {
             v.validate(&mut dxil).unwrap();
         }
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = super::host::Host::new(true) else {
-            eprintln!("no software adapter; the dispatch is skipped");
+        let Ok(host) = super::host::Host::new(true).or_else(|_| super::host::Host::new(false)) else {
+            eprintln!("no SM 6.6 adapter; the dispatch is skipped");
             return;
         };
         let cs = super::HostShader {

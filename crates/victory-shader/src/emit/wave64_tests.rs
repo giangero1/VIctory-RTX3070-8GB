@@ -1501,7 +1501,7 @@ fn an_automatic_barrier_inside_a_lane_branch_runs_on_narrow_hardware() {
 #[test]
 fn thread_count_dispatches_run_only_launched_threads() {
     let _serial = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(true) else { return };
+    let Ok(host) = Host::new(false).or_else(|_| Host::new(true)) else { return };
     for (shape, groups, cases) in [
         ([64, 1, 1], [2, 1, 1], [(77, 1), (127, 1), (128, 1)]),
         ([16, 4, 1], [2, 2, 1], [(17, 5), (23, 7), (32, 8)]),
