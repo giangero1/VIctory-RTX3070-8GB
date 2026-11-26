@@ -2479,6 +2479,17 @@ fn changed_chunks(now: &[u8], was: &[u8], chunk: usize) -> Vec<(usize, usize)> {
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available and both slices have at least n bytes.
+        return unsafe { changed_runs_avx2(&now[..n], &was[..n]) };
+    }
+    changed_runs_scalar(&now[..n], &was[..n])
+}
+
+/// Exact byte differences, used on hosts without AVX2 and for the vector tail.
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
@@ -2497,6 +2508,41 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
         runs.push((first, i - first));
+    }
+    runs
+}
+
+/// # Safety
+/// The processor must support AVX2; both slices must have the same length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |at, len| match runs.last_mut() {
+        Some((last, count)) if *last + *count == at => *count += len,
+        _ => runs.push((at, len)),
+    };
+    let mut at = 0;
+    while at + 32 <= now.len() {
+        // SAFETY: both loads fit in their slices and allow unaligned addresses.
+        let (a, b) = unsafe {
+            (
+                _mm256_loadu_si256(now.as_ptr().add(at).cast()),
+                _mm256_loadu_si256(was.as_ptr().add(at).cast()),
+            )
+        };
+        let mut differs = !_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32;
+        while differs != 0 {
+            let first = differs.trailing_zeros();
+            let len = (differs >> first).trailing_ones();
+            push(at + first as usize, len as usize);
+            differs = u32::MAX.checked_shl(first + len).map_or(0, |mask| differs & mask);
+        }
+        at += 32;
+    }
+    for (offset, len) in changed_runs_scalar(&now[at..], &was[at..]) {
+        push(at + offset, len);
     }
     runs
 }
