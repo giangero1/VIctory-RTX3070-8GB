@@ -37,6 +37,22 @@ pub(crate) enum Op {
 }
 
 impl Op {
+    /// The scalar operations a wave reduction combines its halves with (the two lanes read
+    /// with `v_readlane`). (Upstream VIctory a8bfe78.)
+    fn of_scalar(name: &str) -> Option<Op> {
+        Some(match name {
+            "s_add_u32" | "s_add_i32" => Op::AddU,
+            "s_min_u32" => Op::MinU,
+            "s_max_u32" => Op::MaxU,
+            "s_min_i32" => Op::MinI,
+            "s_max_i32" => Op::MaxI,
+            "s_and_b32" => Op::And,
+            "s_or_b32" => Op::Or,
+            "s_xor_b32" => Op::Xor,
+            _ => return None,
+        })
+    }
+
     fn of(name: &str) -> Option<Op> {
         Some(match name {
             // the low dword of a 64-bit sum (`v_add_co_ci_u32` carries into
@@ -247,6 +263,20 @@ pub(crate) enum Shape {
     },
 }
 
+/// A scalar operand as the simulation has it: a uniform it followed, a constant, or the
+/// value itself.
+fn scalar_sym(inst: &Inst, op: &Operand, uni: &HashMap<Value, Sym>) -> Sym {
+    match *op {
+        Operand::Scalar { code, .. } if code != NULL => match inst.read(Reg::S(code)) {
+            Some(x) => uni.get(&x).copied().unwrap_or(Sym::Uni(x)),
+            None => Sym::Unknown,
+        },
+        Operand::Const(c) => crate::resource::inline(c).map_or(Sym::Unknown, Sym::K),
+        Operand::Literal(x) => Sym::K(x),
+        _ => Sym::Unknown,
+    }
+}
+
 /// The section starting at instruction `start` of a block: its restore
 /// index and the shapes of the values it writes.
 pub(crate) struct Section {
@@ -426,23 +456,23 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             {
                 masked.push(w);
             }
-            // A scalar copied: what its source holds (a dword of a 64-bit sum read from a lane
-            // and moved to the register the code reads it from, `s_mov_b32 s20, s18` after
-            // `v_readlane_b32 s18, v2, 0`; a value from before the section; a constant).
-            if name == "s_mov_b32"
-                && let (Some(Operand::Scalar { code: dc, .. }), Some(s0)) = (dst, src.first())
+            // A uniform copied, or two combined: the halves of a wave64 reduction read
+            // with `v_readlane` (lanes 0 and 32) and joined with `s_add_u32`, `s_min_u32`, ...
+            // (upstream VIctory a8bfe78).
+            let scalar = |k: usize| {
+                src.get(k)
+                    .map_or(Sym::Unknown, |o| scalar_sym(inst, o, &uni))
+            };
+            let result = match (name, Op::of_scalar(name)) {
+                ("s_mov_b32", _) => Some(scalar(0)),
+                (_, Some(op)) => Some(combine(op, scalar(0), scalar(1))),
+                _ => None,
+            };
+            if let (Some(result), Some(Operand::Scalar { code: dc, .. })) = (result, dst)
                 && *dc != NULL
                 && let Some(w) = inst.write(Reg::S(*dc))
             {
-                let sym = match *s0 {
-                    Operand::Scalar { code, .. } if code != NULL => inst
-                        .read(Reg::S(code))
-                        .map_or(Sym::Unknown, |x| uni.get(&x).copied().unwrap_or(Sym::Uni(x))),
-                    Operand::Const(c) => crate::resource::inline(c).map_or(Sym::Unknown, Sym::K),
-                    Operand::Literal(x) => Sym::K(x),
-                    _ => Sym::Unknown,
-                };
-                uni.insert(w, sym);
+                uni.insert(w, result);
             }
             // both dwords of a 64-bit sum moved at once
             if name == "s_mov_b64"

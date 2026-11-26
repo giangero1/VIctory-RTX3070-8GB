@@ -84,6 +84,8 @@
 //!   It binds nothing.
 
 mod bitcode;
+#[cfg(all(test, windows))]
+mod belobug_wave64_tests;
 mod container;
 #[cfg(all(test, windows))]
 mod console_wave_tests;
