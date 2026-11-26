@@ -11117,7 +11117,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // d16: two 16-bit channels per VGPR, low half first.
-        let d16 = name.starts_with("buffer_") && name.contains("_format_d16_");
+        let d16 = name.contains("_format_d16_");
         let plain = name.replace("_format_d16_", "_format_");
         let (typed, count) = match plain
             .strip_prefix("buffer_load_")
@@ -11463,7 +11463,29 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+            let mut channels = self.format_load(h, off, f, count)?;
+            if d16 {
+                let (_, numeric) = buffer_format(f).ok_or("a buffer format")?;
+                let mask = self.s.m.i32(0xffff);
+                let shift = self.s.m.i32(16);
+                let halves: Vec<V> = channels.into_iter().map(|channel| {
+                    if matches!(numeric, Numeric::Uint | Numeric::Sint) {
+                        self.s.m.bin(c, Bin::And, channel, mask)
+                    } else {
+                        let value = self.as_float(channel);
+                        self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[value])
+                    }
+                }).collect();
+                channels = halves.chunks(2).map(|pair| {
+                    if let [lo, hi] = *pair {
+                        let high = self.s.m.bin(c, Bin::Shl, hi, shift);
+                        self.s.m.bin(c, Bin::Or, lo, high)
+                    } else {
+                        pair[0]
+                    }
+                }).collect();
+            }
+            for (k, x) in channels.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
