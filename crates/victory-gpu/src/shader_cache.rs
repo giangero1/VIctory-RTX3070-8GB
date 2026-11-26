@@ -73,6 +73,9 @@ fn build() -> [u8; 32] {
         h.update(exe);
     }
     h.update(&victory_shader::emit::translation_fingerprint());
+    if victory_shader::emit::constants_raw() {
+        h.update(b"VICTORY_PORT_CBV=1\0");
+    }
     h.update(include_bytes!("shader_cache.rs"));
     *h.finalize().as_bytes()
 }

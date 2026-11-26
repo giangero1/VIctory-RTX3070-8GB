@@ -4039,29 +4039,67 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
                 let used = entries.iter().find(|(_, u)| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        // Mirror `root_view`: when the constant buffer lives in
-                        // an existing shadow copy at a 256-byte-aligned host GPU
-                        // address and fits within D3D12's 64 KiB CBV limit, bind
-                        // the shadow directly instead of allocating upload
-                        // scratch and emitting a `Step::Fill` that stalls on
-                        // in-flight shader writes.
-                        let aligned_size = size.next_multiple_of(256);
-                        if aligned_size > 0
-                            && aligned_size <= 65536
-                            && let Some(shadow) =
-                                crate::shadow::find(address, u64::from(aligned_size))
-                            && shadow.gpu(address) % 256 == 0
-                            && shadow.left(address) >= u64::from(aligned_size)
-                        {
-                            shadow.refresh(list, address, u64::from(aligned_size));
-                            host.constant_at(index, shadow.gpu(address), size);
-                        } else {
-                            let Some((gpu, to)) = list.scratch(u64::from(size)) else {
-                                host.make_null(index);
+                        if crate::port_cbv::on() {
+                            if crate::port_cbv::in_place_on() {
+                                let raw_size = size.next_multiple_of(4);
+                                if raw_size > 0
+                                    && let Some(shadow) =
+                                        crate::shadow::find(address, u64::from(raw_size))
+                                {
+                                    let gpu = shadow.gpu(address);
+                                    if crate::port_cbv::raw_ok(gpu)
+                                        && shadow.left(address) >= u64::from(raw_size)
+                                    {
+                                        shadow.refresh(list, address, u64::from(raw_size));
+                                        if host.constant_raw_at(index, &shadow.buffer, gpu, size) {
+                                            crate::port_cbv::in_place(size);
+                                            if let Some(title) = title_first {
+                                                host.buffer_slot_tabled(title + k);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    crate::port_cbv::copied(false);
+                                } else {
+                                    crate::port_cbv::copied(true);
+                                }
+                            }
+                            let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                                host.null_raw_at(index);
+                                if let Some(title) = title_first {
+                                    host.buffer_slot_tabled(title + k);
+                                }
                                 continue;
                             };
                             list.defer_fill(to, address as *const u8, size as usize);
-                            host.constant_at(index, gpu, size);
+                            if !host.constant_raw_at(index, &buffer, gpu, size) {
+                                host.null_raw_at(index);
+                            }
+                        } else {
+                            // Mirror `root_view`: when the constant buffer lives in
+                            // an existing shadow copy at a 256-byte-aligned host GPU
+                            // address and fits within D3D12's 64 KiB CBV limit, bind
+                            // the shadow directly instead of allocating upload
+                            // scratch and emitting a `Step::Fill` that stalls on
+                            // in-flight shader writes.
+                            let aligned_size = size.next_multiple_of(256);
+                            if aligned_size > 0
+                                && aligned_size <= 65536
+                                && let Some(shadow) =
+                                    crate::shadow::find(address, u64::from(aligned_size))
+                                && shadow.gpu(address) % 256 == 0
+                                && shadow.left(address) >= u64::from(aligned_size)
+                            {
+                                shadow.refresh(list, address, u64::from(aligned_size));
+                                host.constant_at(index, shadow.gpu(address), size);
+                            } else {
+                                let Some((gpu, to)) = list.scratch(u64::from(size)) else {
+                                    host.make_null(index);
+                                    continue;
+                                };
+                                list.defer_fill(to, address as *const u8, size as usize);
+                                host.constant_at(index, gpu, size);
+                            }
                         }
                         if let Some(title) = title_first {
                             host.buffer_slot_tabled(title + k);

@@ -3028,6 +3028,17 @@ impl HostHeap {
         };
     }
 
+    /// Renderer port 5 (`crate::port_cbv`): makes slot `index` a raw buffer SRV
+    /// (`DXGI_FORMAT_R32_TYPELESS`) of `size` bytes at `gpu` of `buffer`, directly
+    /// in the single 1M-slot descriptor heap.
+    pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+        if !constant_raw(buffer, gpu, size, self.cpu(index)) {
+            return false;
+        }
+        self.keep(index, Some(buffer.clone()));
+        true
+    }
+
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
@@ -4144,6 +4155,45 @@ fn twin_uav(
     Some(desc)
 }
 
+/// Renderer port 5 (`crate::port_cbv`): writes a raw buffer SRV for a constant
+/// buffer of `size` bytes at `gpu` of `buffer` directly into `at`.
+fn constant_raw(
+    buffer: &ID3D12Resource,
+    gpu: u64,
+    size: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(host) = host() else { return false };
+    // SAFETY: a live buffer.
+    let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+    let Some(offset) = gpu
+        .checked_sub(base)
+        .filter(|&o| o < width && crate::port_cbv::raw_ok(o))
+    else {
+        return false;
+    };
+    let bytes = u64::from(cbv_size(size)).min(width - offset) & !3;
+    if bytes == 0 {
+        return false;
+    }
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: offset / 4,
+                NumElements: (bytes / 4) as u32,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    // SAFETY: a slot of our heap and a live buffer covering `[offset, offset + bytes)`.
+    unsafe { host.device.CreateShaderResourceView(buffer, Some(&desc), at) };
+    true
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -4153,6 +4203,23 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
+            if crate::port_cbv::on() {
+                if !crate::port_cbv::raw_ok(gpu) {
+                    return None;
+                }
+                let offset = shadow.offset(address);
+                let left = shadow.left(address);
+                let req = u64::from(cbv_size(size)).min(left) & !3;
+                if req == 0 {
+                    return None;
+                }
+                shadow.require_gpu_offsets(offset, offset + req, crate::reserved_windows::RequestSource::DescriptorCbv);
+                if constant_raw(&shadow.buffer, gpu, size, at) {
+                    crate::port_cbv::twinned();
+                    return Some(Some(shadow.buffer.clone()));
+                }
+                return None;
+            }
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),
@@ -4529,6 +4596,9 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
+            if crate::port_cbv::on() {
+                return null_buffer_view(at);
+            }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
             // SAFETY: a slot of our heap; a zero location makes a null view.
             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };

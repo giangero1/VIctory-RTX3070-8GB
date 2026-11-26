@@ -4712,6 +4712,7 @@ fn late_line(frames: f64) {
             );
         }
     }
+    crate::port_cbv::log(frames);
 }
 
 /// Ranges shaders may have written in this frame or the two before (`VICTORY_INDIRECT_RAW=3`).
@@ -8779,6 +8780,12 @@ impl HostList {
     /// it and the CPU pointer.
     pub(crate) fn upload(&self, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         self.scratch_in(size, 512, |buffer, at, _, data| (buffer.clone(), at, data))
+    }
+
+    /// `len` bytes of upload memory (256-byte aligned) until the list is
+    /// reset: the resource, the host GPU address, and the CPU pointer.
+    pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.scratch_in(len, 256, |buffer, _, gpu, data| (buffer.clone(), gpu, data))
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
