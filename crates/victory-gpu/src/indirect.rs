@@ -429,7 +429,6 @@ fn clamp_into(
 /// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
-#[cfg(any(test, feature = "diagnostics"))]
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
