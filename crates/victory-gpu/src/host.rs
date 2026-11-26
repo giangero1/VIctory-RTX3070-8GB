@@ -346,7 +346,7 @@ fn reaper() {
         let us = began.elapsed().as_micros() as u64;
         let before = REAPED[0].fetch_add(count, Ordering::Relaxed);
         let spent = REAPED[1].fetch_add(us, Ordering::Relaxed) + us;
-        if (before + count) / 4096 != before / 4096 {
+        if (before + count) / 131072 != before / 131072 {
             tracing::info!(
                 "host objects dropped by reaper (VICTORY_REAPER): {} so far in {:.1} ms ({:.0} us each); batch {count} in {:.1} ms",
                 before + count,
@@ -9095,7 +9095,27 @@ impl HostList {
                 _ => None,
             })
             .collect();
-        textures.iter().filter(|staging| !staging.refresh_ahead()).count() as u64
+        // While the queue is behind (the last pass left slots due), read on
+        // scoped threads (`VICTORY_REFRESH_WIDE=<n>`, 4 unless said; `0`/`1`: single thread).
+        static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let threads = *THREADS.get_or_init(|| {
+            std::env::var("VICTORY_REFRESH_WIDE")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(4usize)
+                .clamp(1, 8)
+        });
+        if threads < 2 || textures.len() < 4 || !crate::draw::BACKLOG_LEFT.load(Ordering::Relaxed) {
+            return textures.iter().filter(|staging| !staging.refresh_ahead()).count() as u64;
+        }
+        let per = textures.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = textures
+                .chunks(per)
+                .map(|chunk| scope.spawn(move || chunk.iter().filter(|staging| !staging.refresh_ahead()).count() as u64))
+                .collect();
+            parts.into_iter().map(|p| p.join().unwrap_or(0)).sum()
+        })
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`

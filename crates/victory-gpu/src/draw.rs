@@ -892,6 +892,11 @@ fn dropped(pipeline: usize) {
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the last pass over textures picked by index left slots due
+/// behind it: [`crate::heap_worker`] then runs another at once, and the
+/// textures read ahead go on several threads (`HostList::refresh_textures_ahead`).
+pub(crate) static BACKLOG_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
 }
@@ -2876,6 +2881,9 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
         };
         let began = std::time::Instant::now();
         let mut served = true;
+        if !only {
+            BACKLOG_LEFT.store(due.len() >= 4096, Ordering::Relaxed);
+        }
         for (index, write) in due {
             if only {
                 if sourced_bytes >= sourced_at_most {
@@ -2883,11 +2891,15 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
                     break;
                 }
             } else if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                BACKLOG_LEFT.store(true, Ordering::Relaxed);
                 served = false;
                 break;
             }
             let ahead = matches!(into, Into::Ahead(_));
             if ahead && crate::heap_worker::make_way() {
+                if !only {
+                    BACKLOG_LEFT.store(true, Ordering::Relaxed);
+                }
                 break;
             }
             // The record the slot has now, and the texture it names held

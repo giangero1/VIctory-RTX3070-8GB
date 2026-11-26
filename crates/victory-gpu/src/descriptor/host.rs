@@ -887,7 +887,7 @@ static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// The most ranges kept between texture passes.
-const MOST_TEXTURE_CHANGES: usize = 1 << 15;
+const MOST_TEXTURE_CHANGES: usize = 1 << 18;
 /// Leave room for a burst of new ranges after compacting under the queue lock.
 const TEXTURE_CHANGE_HEADROOM: usize = MOST_TEXTURE_CHANGES / 8;
 
