@@ -788,16 +788,16 @@ mod tests {
     fn buffer_states_transition_between_writes_and_reads() {
         let mut s = BufferStates::default();
         // First uses: the prelude's.
-        assert_eq!(s.update(1, 'a', BUFFER_WRITE), None);
-        assert_eq!(s.update(2, 'b', BUFFER_READ), None);
+        assert_eq!(s.update(1, || 'a', BUFFER_WRITE), None);
+        assert_eq!(s.update(2, || 'b', BUFFER_READ), None);
         assert!(!s.can_gather(1));
         assert!(s.can_gather(2));
-        assert_eq!(s.update(1, 'a', BUFFER_WRITE), None);
+        assert_eq!(s.update(1, || 'a', BUFFER_WRITE), None);
         s.next_command();
-        assert_eq!(s.update(1, 'a', BUFFER_READ), Some(BUFFER_WRITE));
-        assert_eq!(s.update(1, 'a', BUFFER_READ), None);
+        assert_eq!(s.update(1, || 'a', BUFFER_READ), Some(BUFFER_WRITE));
+        assert_eq!(s.update(1, || 'a', BUFFER_READ), None);
         s.next_command();
-        assert_eq!(s.update(1, 'a', BUFFER_WRITE), Some(BUFFER_READ));
+        assert_eq!(s.update(1, || 'a', BUFFER_WRITE), Some(BUFFER_READ));
         let sorted = |mut v: Vec<(char, u32)>| {
             v.sort_unstable();
             v
@@ -816,14 +816,14 @@ mod tests {
     fn buffer_states_keep_a_command_writing() {
         let mut s = BufferStates::default();
         s.next_command();
-        assert_eq!(s.update(1, 'a', BUFFER_WRITE), None);
-        assert_eq!(s.update(1, 'a', BUFFER_READ), None);
+        assert_eq!(s.update(1, || 'a', BUFFER_WRITE), None);
+        assert_eq!(s.update(1, || 'a', BUFFER_READ), None);
         s.next_command();
-        assert_eq!(s.update(1, 'a', BUFFER_READ), Some(BUFFER_WRITE));
-        assert_eq!(s.update(1, 'a', BUFFER_WRITE), Some(BUFFER_READ));
-        assert_eq!(s.update(1, 'a', BUFFER_READ), None);
+        assert_eq!(s.update(1, || 'a', BUFFER_READ), Some(BUFFER_WRITE));
+        assert_eq!(s.update(1, || 'a', BUFFER_WRITE), Some(BUFFER_READ));
+        assert_eq!(s.update(1, || 'a', BUFFER_READ), None);
         s.next_command();
-        assert_eq!(s.update(1, 'a', BUFFER_READ), Some(BUFFER_WRITE));
+        assert_eq!(s.update(1, || 'a', BUFFER_READ), Some(BUFFER_WRITE));
         let lasts: Vec<_> = s.lasts().map(|(r, l)| (*r, l)).collect();
         assert_eq!(lasts, [('a', BUFFER_READ)]);
     }
@@ -1217,12 +1217,12 @@ impl<R> BufferStates<R> {
     /// The list uses `copy` (`resource`) in `wanted`: the state it leaves,
     /// if a transition must be recorded now. A first use records nothing:
     /// the prelude moves the buffer there.
-    pub(crate) fn update(&mut self, copy: usize, resource: R, wanted: u32) -> Option<u32> {
+    pub(crate) fn update(&mut self, copy: usize, resource: impl FnOnce() -> R, wanted: u32) -> Option<u32> {
         let command = self.command;
         let wrote = (wanted == BUFFER_WRITE).then_some(command);
         match self.by_copy.entry(copy) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, wrote, resource));
+                v.insert((wanted, wanted, wrote, resource()));
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -7570,7 +7570,7 @@ impl HostList {
     /// [`BUFFER_WRITE`]) in this list: see [`BufferStates`].
     pub(crate) fn buffer_state(&self, buffer: &ID3D12Resource, wanted: u32) {
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(before) = buffers.update(buffer.as_raw() as usize, buffer.clone(), wanted) {
+        if let Some(before) = buffers.update(buffer.as_raw() as usize, || buffer.clone(), wanted) {
             let barrier = transition(
                 buffer,
                 D3D12_RESOURCE_STATES(before as i32),
