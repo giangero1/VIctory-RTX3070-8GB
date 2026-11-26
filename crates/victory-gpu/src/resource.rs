@@ -1135,9 +1135,16 @@ pub(crate) struct HostTexture {
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
+    /// Frame in which this host copy was last asked for or submitted.
+    last_used_frame: std::sync::atomic::AtomicU64,
+    /// Highest host queue fence value of a submission naming this copy.
+    last_fence_value: std::sync::atomic::AtomicU64,
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
+    /// Cleared once [`HOST_TEXTURES`] / [`KINDS`] are decremented (at eviction
+    /// or in `Drop`, whichever comes first).
+    counted: std::sync::atomic::AtomicBool,
     /// Made without memory of its own (`crate::tiles`): the tiles its
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
@@ -1158,7 +1165,7 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 #[cfg(windows)]
 struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
-    /// [`let_go_idle`] and when the title releases the resource.
+    /// [`let_go_idle`], [`evict_lru_textures`], and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
     /// The state and clear value the title created the texture with.
     state: u32,
@@ -1424,6 +1431,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
+    let want_fill_room = fills(&r.desc) && make && !r.host.refused.load(Relaxed);
+    if want_fill_room
+        && lru_evict_enabled()
+        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && !room_raw()
+    {
+        let want = footprint(&r.desc).map_or(16 << 20, |f| f.size.max(4 << 20));
+        let _ = evict_lru_textures(want);
+    }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
@@ -1515,7 +1531,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
     }
-    r.host.used.store(crate::host::moment(), Relaxed);
+    let now = crate::host::moment();
+    r.host.used.store(now, Relaxed);
+    if let Some((host, _)) = made.as_ref() {
+        host.note_used(now >> 32);
+    }
     made.clone()
 }
 
@@ -1542,19 +1562,39 @@ pub(crate) fn host_made<'a>(
 /// limit on those copies' bytes instead). Past the budget the system moves
 /// the card's memory into the PC's, which ended runs 20 and 24.
 #[cfg(windows)]
-pub(crate) fn room() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    const FLOOR: u64 = 2 << 30;
-    const WITHOUT_BUDGET: u64 = 4 << 30;
+fn budget_override_bytes() -> Option<u64> {
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
+    let env_limit = *LIMIT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
         mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
     });
+    #[cfg(test)]
+    if let override_bytes @ 1.. = TEST_BUDGET_BYTES.load(std::sync::atomic::Ordering::Acquire) {
+        return Some(override_bytes);
+    }
+    env_limit
+}
+
+#[cfg(all(windows, test))]
+static TEST_BUDGET_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(windows, test))]
+static TEST_LRU_HEAP_EVICT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(u8::MAX);
+
+#[cfg(all(windows, test))]
+static TEST_EVICT_MIN_IDLE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(windows)]
+fn room_raw() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const FLOOR: u64 = 2 << 30;
+    const WITHOUT_BUDGET: u64 = 4 << 30;
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    if let Some(limit) = budget_override_bytes() {
         return filled < limit;
     }
     // The floor is a third of the card's budget at most: on a card whose whole budget is
@@ -1580,6 +1620,31 @@ pub(crate) fn room() -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn room() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if room_raw() {
+        return true;
+    }
+    if !lru_evict_enabled() {
+        return false;
+    }
+    // Avoid rescanning `TEXTURES` repeatedly within the same frame and fence
+    // step if an earlier pass found nothing evictable yet.
+    static LAST_DRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let fence = crate::host::host().map_or(0, |h| h.completed_fence());
+    let stamp = ((crate::frame::current() & 0xffff_ffff) << 32) | ((fence & 0x7fff_ffff) | 1);
+    if LAST_DRY.load(Relaxed) == stamp {
+        return false;
+    }
+    let outcome = evict_lru_textures(32 << 20);
+    if outcome.evicted_bytes == 0 {
+        LAST_DRY.store(stamp, Relaxed);
+        return false;
+    }
+    room_raw()
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -2052,6 +2117,7 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
+            host.uncount();
             crate::host::retire(host);
         }
     }
@@ -2320,6 +2386,372 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
     }
 }
 
+/// Fence-safe LRU texture eviction counters: evicted count, evicted bytes,
+/// unmade heap slots, skipped in-flight textures.
+#[cfg(windows)]
+pub(crate) static LRU_EVICT_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(windows)]
+static NEED_HEAP_EVICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn lru_evict_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_LRU_EVICT").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn parse_lru_heap_evict(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.is_some_and(|v| v == "1")
+}
+
+/// Whether LRU pressure eviction may unmake live shader-visible `HostHeap`
+/// slots (`VICTORY_TEXTURE_LRU_HEAP_EVICT=1`, default off).
+#[cfg(windows)]
+fn lru_heap_evict_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ON.get_or_init(|| {
+        parse_lru_heap_evict(std::env::var_os("VICTORY_TEXTURE_LRU_HEAP_EVICT").as_deref())
+    });
+    #[cfg(test)]
+    if let override_mode @ 0..=1 = TEST_LRU_HEAP_EVICT.load(std::sync::atomic::Ordering::Acquire) {
+        return override_mode == 1;
+    }
+    env_on
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvictPolicy {
+    pub(crate) min_idle_ms: u64,
+    pub(crate) min_idle_frames: u64,
+    pub(crate) slot_cooldown_frames: u64,
+    pub(crate) max_victims: usize,
+    pub(crate) allow_heap_unmake: bool,
+}
+
+#[cfg(windows)]
+impl Default for EvictPolicy {
+    fn default() -> Self {
+        Self {
+            min_idle_ms: 1_000,
+            min_idle_frames: 2,
+            slot_cooldown_frames: 240,
+            max_victims: 256,
+            allow_heap_unmake: false,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EvictOutcome {
+    pub(crate) evicted_count: u64,
+    pub(crate) evicted_bytes: u64,
+    pub(crate) unmade_slots: u64,
+    pub(crate) skipped_in_flight: u64,
+}
+
+#[cfg(windows)]
+fn pressured_min_idle_ms() -> u64 {
+    let default_ms = EvictPolicy::default().min_idle_ms;
+    #[cfg(test)]
+    {
+        let override_ms = TEST_EVICT_MIN_IDLE_MS.load(std::sync::atomic::Ordering::Acquire);
+        if override_ms != u64::MAX {
+            return override_ms;
+        }
+    }
+    default_ms
+}
+
+/// Serviced from `Host::submit` under `Host::submitted` when no flights are
+/// in the air (`!behind`), right before `descriptor::make_waiting()`.
+#[cfg(windows)]
+pub(crate) fn evict_if_pressured() {
+    if !lru_evict_enabled() {
+        return;
+    }
+    let heap_evict = lru_heap_evict_enabled();
+    let deferred =
+        heap_evict && NEED_HEAP_EVICT.swap(false, std::sync::atomic::Ordering::AcqRel);
+    if deferred || !room_raw() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _ = evict_lru_textures_with(
+            64 << 20,
+            host.completed_fence(),
+            host.last_signalled_fence(),
+            crate::host::submissions_in_flight(),
+            EvictPolicy {
+                min_idle_ms: pressured_min_idle_ms(),
+                allow_heap_unmake: heap_evict,
+                ..EvictPolicy::default()
+            },
+        );
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn evict_lru_textures(target_bytes: u64) -> EvictOutcome {
+    let Some(host) = crate::host::host() else {
+        return EvictOutcome::default();
+    };
+    evict_lru_textures_with(
+        target_bytes,
+        host.completed_fence(),
+        host.last_signalled_fence(),
+        crate::host::submissions_in_flight(),
+        EvictPolicy::default(),
+    )
+}
+
+/// Fence-safe 2-pass LRU eviction of title-filled host textures (`fills`).
+/// Never evicts a texture whose `last_fence_value > completed_fence`, whose
+/// `Arc::strong_count > 1`, or whose COM reference count exceeds `1`, and
+/// never releases COM objects inside any lock.
+#[cfg(windows)]
+pub(crate) fn evict_lru_textures_with(
+    target_bytes: u64,
+    completed_fence: u64,
+    last_signalled_fence: u64,
+    in_flight_submissions: u64,
+    policy: EvictPolicy,
+) -> EvictOutcome {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    use windows::core::Interface;
+
+    struct Candidate {
+        at: usize,
+        raw: usize,
+        last_frame: u64,
+        used_moment: u64,
+        bytes: u64,
+        needs_heap_unmake: bool,
+    }
+
+    if target_bytes == 0 || policy.max_victims == 0 {
+        return EvictOutcome::default();
+    }
+    let can_unmake_heaps = policy.allow_heap_unmake
+        && in_flight_submissions == 0
+        && completed_fence >= last_signalled_fence;
+    let now_frame = crate::frame::current();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut skipped_in_flight = 0u64;
+    let mut blocked_on_heaps = false;
+
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: a texture leaves `TEXTURES` before it is freed, under `all`.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) || crate::texture::host_wrote(at) {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((host, _)) = made.as_ref() else {
+                continue;
+            };
+            let bytes = match &host.tiled {
+                Some(tiled) => tiled.given_bytes(),
+                None => host.bytes,
+            };
+            if bytes == 0 {
+                continue;
+            }
+            if std::sync::Arc::strong_count(host) > 1
+                || host.last_fence_value.load(Acquire) > completed_fence
+            {
+                skipped_in_flight += 1;
+                continue;
+            }
+            let used = r.host.used.load(Relaxed);
+            let last_frame = host.last_used_frame.load(Relaxed);
+            if now_frame.saturating_sub(last_frame) < policy.min_idle_frames
+                || (policy.min_idle_ms > 0
+                    && !crate::host::long_ago(used, policy.min_idle_ms, policy.min_idle_frames))
+            {
+                continue;
+            }
+            let raw = host.texture.as_raw() as usize;
+            let refs = crate::host::references(&host.texture);
+            if refs == 1 {
+                candidates.push(Candidate {
+                    at,
+                    raw,
+                    last_frame,
+                    used_moment: used,
+                    bytes,
+                    needs_heap_unmake: false,
+                });
+            } else if can_unmake_heaps {
+                candidates.push(Candidate {
+                    at,
+                    raw,
+                    last_frame,
+                    used_moment: used,
+                    bytes,
+                    needs_heap_unmake: true,
+                });
+            } else if policy.allow_heap_unmake {
+                blocked_on_heaps = true;
+            }
+        }
+    }
+
+    if skipped_in_flight > 0 {
+        LRU_EVICT_STATS[3].fetch_add(skipped_in_flight, Relaxed);
+    }
+    if blocked_on_heaps {
+        NEED_HEAP_EVICT.store(true, Release);
+    }
+    if candidates.is_empty() {
+        return EvictOutcome {
+            skipped_in_flight,
+            ..EvictOutcome::default()
+        };
+    }
+
+    candidates.sort_unstable_by(|a, b| {
+        a.last_frame
+            .cmp(&b.last_frame)
+            .then_with(|| (a.used_moment & 0xffff_ffff).cmp(&(b.used_moment & 0xffff_ffff)))
+            .then_with(|| a.needs_heap_unmake.cmp(&b.needs_heap_unmake))
+            .then_with(|| b.bytes.cmp(&a.bytes))
+    });
+
+    let cushion = target_bytes.saturating_add(target_bytes >> 2);
+    let mut selected: Vec<Candidate> = Vec::new();
+    let mut planned = 0u64;
+    for c in candidates {
+        if selected.len() >= policy.max_victims || planned >= cushion {
+            break;
+        }
+        planned = planned.saturating_add(c.bytes);
+        selected.push(c);
+        if planned >= target_bytes && selected.iter().all(|s| !s.needs_heap_unmake) {
+            break;
+        }
+    }
+
+    let mut unmade_slots = 0u64;
+    let mut waiting_shader_resources: Vec<usize> = Vec::new();
+    let heap_victims: std::collections::HashSet<usize> = selected
+        .iter()
+        .filter(|c| c.needs_heap_unmake)
+        .map(|c| c.raw)
+        .collect();
+    if !heap_victims.is_empty() {
+        if crate::host::submissions_in_flight() == 0 {
+            let (unmade, resources) = crate::descriptor::evict_kept_resources(
+                &heap_victims,
+                now_frame,
+                policy.slot_cooldown_frames,
+            );
+            unmade_slots = unmade as u64;
+            waiting_shader_resources = resources;
+            if unmade_slots > 0 {
+                LRU_EVICT_STATS[2].fetch_add(unmade_slots, Relaxed);
+            }
+        } else {
+            NEED_HEAP_EVICT.store(true, Release);
+        }
+    }
+
+    let mut to_retire: Vec<Made> = Vec::new();
+    let mut staged_to_drop: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
+    let mut evicted_ats: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut evicted_count = 0u64;
+    let mut evicted_bytes = 0u64;
+    let mut first_victim = None;
+
+    {
+        let all = textures();
+        let now_frame = crate::frame::current();
+        for c in selected {
+            if evicted_bytes >= target_bytes && !c.needs_heap_unmake {
+                continue;
+            }
+            if !all.contains(&c.at) {
+                continue;
+            }
+            // SAFETY: `c.at` is verified live in `TEXTURES` under `all`.
+            let r = unsafe { &*(c.at as *const Resource) };
+            if !fills(&r.desc) || crate::texture::host_wrote(c.at) {
+                continue;
+            }
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let ok = made.as_ref().is_some_and(|(host, _)| {
+                let used = r.host.used.load(Relaxed);
+                let last_frame = host.last_used_frame.load(Relaxed);
+                let idle_ok = now_frame.saturating_sub(last_frame) >= policy.min_idle_frames
+                    && (policy.min_idle_ms == 0
+                        || crate::host::long_ago(used, policy.min_idle_ms, policy.min_idle_frames));
+                idle_ok
+                    && host.texture.as_raw() as usize == c.raw
+                    && host.last_fence_value.load(Acquire) <= completed_fence
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+            });
+            if ok && let Some(taken) = made.take() {
+                if let Some(staged) = crate::texture::take_staged(c.at as This) {
+                    staged_to_drop.push(staged);
+                }
+                r.host.gone.store(true, Relaxed);
+                let reclaimed = match &taken.0.tiled {
+                    Some(tiled) => tiled.given_bytes(),
+                    None => taken.0.bytes,
+                };
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(taken.0.bytes, Relaxed);
+                evicted_ats.insert(c.at);
+                evicted_count += 1;
+                evicted_bytes += reclaimed;
+                if first_victim.is_none() {
+                    first_victim = Some(c.at);
+                }
+                to_retire.push(taken);
+            }
+        }
+        for res in waiting_shader_resources {
+            if !evicted_ats.contains(&res) && all.contains(&res) && !host_waits(res as This) {
+                crate::descriptor::texture_made(res);
+            }
+        }
+    }
+
+    drop(staged_to_drop);
+    for (host, twin) in to_retire {
+        host.uncount();
+        crate::host::retire(host);
+        if let Some(twin) = twin {
+            crate::host::retire(twin);
+        }
+    }
+
+    if evicted_count > 0 {
+        LRU_EVICT_STATS[0].fetch_add(evicted_count, Relaxed);
+        LRU_EVICT_STATS[1].fetch_add(evicted_bytes, Relaxed);
+        crate::host::trail(|| {
+            format!(
+                "lru evict: {evicted_count} fence-completed filled textures evicted ({} KiB, {unmade_slots} heap slots unmade, {skipped_in_flight} in-flight skipped); first: {:#x}",
+                evicted_bytes >> 10,
+                first_victim.unwrap_or(0)
+            )
+        });
+    }
+
+    EvictOutcome {
+        evicted_count,
+        evicted_bytes,
+        unmade_slots,
+        skipped_in_flight,
+    }
+}
+
 #[cfg(windows)]
 impl HostTexture {
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
@@ -2331,7 +2763,10 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
+            last_used_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            last_fence_value: std::sync::atomic::AtomicU64::new(0),
             filled: false,
+            counted: std::sync::atomic::AtomicBool::new(true),
             tiled: None,
         }
     }
@@ -2348,22 +2783,44 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
+            last_used_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            last_fence_value: std::sync::atomic::AtomicU64::new(0),
             filled: false,
+            counted: std::sync::atomic::AtomicBool::new(true),
             tiled: Some(tiled),
         }
     }
-}
 
-#[cfg(windows)]
-impl Drop for HostTexture {
-    fn drop(&mut self) {
+    fn uncount(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        if !self.counted.swap(false, Relaxed) {
+            return;
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
         }
+    }
+
+    pub(crate) fn note_used(&self, frame: u64) {
+        self.last_used_frame
+            .fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_submitted(&self, frame: u64, fence: u64) {
+        self.last_used_frame
+            .fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+        self.last_fence_value
+            .fetch_max(fence, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HostTexture {
+    fn drop(&mut self) {
+        self.uncount();
     }
 }
 
@@ -4975,5 +5432,76 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[test]
+    fn fence_safe_lru_eviction_skips_in_flight_and_respects_heap_opt_in() {
+        use std::ffi::OsStr;
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release as AtomicRelease};
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+        assert!(!parse_lru_heap_evict(None));
+        assert!(!parse_lru_heap_evict(Some(OsStr::new("0"))));
+        assert!(parse_lru_heap_evict(Some(OsStr::new("1"))));
+        assert!(!EvictPolicy::default().allow_heap_unmake);
+
+        static LRU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = LRU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                TEST_BUDGET_BYTES.store(0, AtomicRelease);
+                TEST_LRU_HEAP_EVICT.store(u8::MAX, AtomicRelease);
+                TEST_EVICT_MIN_IDLE_MS.store(u64::MAX, AtomicRelease);
+                NEED_HEAP_EVICT.store(false, AtomicRelease);
+            }
+        }
+        let _guard = ResetGuard;
+        TEST_LRU_HEAP_EVICT.store(0, AtomicRelease);
+        TEST_EVICT_MIN_IDLE_MS.store(0, AtomicRelease);
+        NEED_HEAP_EVICT.store(false, AtomicRelease);
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let desc = texture(128, 128, 28, 1);
+        let mut tex_idle = null;
+        let mut tex_inflight = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut tex_idle), S_OK);
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut tex_inflight), S_OK);
+
+        let copy_idle = host_copy(tex_idle).expect("idle host copy");
+        let bytes = copy_idle.bytes;
+        let list_done = host.new_list().expect("list_done");
+        list_done.transition(tex_idle, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32);
+        list_done.close();
+        let fence_done = host.submit_fenced_for_test(&list_done, true);
+        while host.completed_fence() < fence_done {
+            std::thread::yield_now();
+        }
+        drop(copy_idle);
+
+        // Keep an Arc clone alive via `list_inflight` so `tex_inflight` cannot be evicted.
+        let list_inflight = host.new_list().expect("list_inflight");
+        list_inflight.transition(tex_inflight, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32);
+
+        crate::frame::advance_for_test(4);
+        let current_filled = KINDS[1].load(Relaxed);
+        TEST_BUDGET_BYTES.store(current_filled.saturating_sub(bytes / 2).max(1), AtomicRelease);
+        let before_evict = LRU_EVICT_STATS[0].load(Relaxed);
+        let before_skipped = LRU_EVICT_STATS[3].load(Relaxed);
+        host.with_submit_lock_for_test(|| evict_if_pressured());
+        crate::host::flush_reaper_for_test();
+
+        assert!(LRU_EVICT_STATS[0].load(Relaxed) > before_evict, "completed idle texture should evict");
+        assert!(LRU_EVICT_STATS[3].load(Relaxed) > before_skipped, "in-flight list texture should be skipped");
+        assert!(hosted(tex_idle, false).is_none(), "evicted texture should be gone");
+        assert!(hosted(tex_inflight, false).is_some(), "in-flight texture must stay resident");
+        assert!(!NEED_HEAP_EVICT.load(Acquire));
+
+        drop(list_inflight);
+        assert_eq!(slot::<Release>(tex_idle, 0x10)(tex_idle), 0);
+        assert_eq!(slot::<Release>(tex_inflight, 0x10)(tex_inflight), 0);
     }
 }

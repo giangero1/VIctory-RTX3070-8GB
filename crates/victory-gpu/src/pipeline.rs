@@ -707,6 +707,23 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// As [`host_pipeline`], for a draw into render target and depth views of
+/// the formats `bound`: if a bound render target view has another format
+/// than the title's pipeline declares for its slot (`host::formats_differ`),
+/// the host pipeline of the same shaders and state made for the bound
+/// formats (`make::for_formats`).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = &pipeline(this).host;
+    if p.formats != *bound && host::formats_differ(&p.formats, bound) {
+        return make::for_formats(p, bound);
+    }
+    make::ready(p)
+}
+
 /// A compute pipeline's thread group size as the console runs it.
 #[cfg(windows)]
 pub(crate) fn group_size(this: This) -> Option<[u32; 3]> {

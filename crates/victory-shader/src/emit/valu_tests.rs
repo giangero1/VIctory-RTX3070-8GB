@@ -1844,3 +1844,94 @@ fn legacy_mad_fuses_its_product_and_flushes_its_sources() {
         assert_eq!(got, want[i], "{backend}: case {i}");
     });
 }
+
+/// SDWA `dst_sel:WORD_0 dst_unused:UNUSED_SEXT` (`dst_unused = 1`) sign-extends
+/// bit 15 of a 16-bit result into bits 16..31 (upstream VIctory #3124), while
+/// reserved `dst_unused = 3` is refused.
+#[test]
+fn sdwa_dst_unused_sext_sign_extends_word_0() {
+    let sdwa_add_f16 = |dst_unused: u32| -> [u32; 2] {
+        [
+            0x32 << 25 | (1u32 << 17) | (2u32 << 9) | 0xF9,
+            1 | (4 << 8) | ((dst_unused & 3) << 11) | (6 << 16) | (6 << 24),
+        ]
+    };
+    let mut words = Vec::new();
+    words.extend_from_slice(&sdwa_add_f16(1)); // v1 = sext16(v1 + v2)
+    words.push(vop1(0x001, 0, vgpr(1))); // v0 = v1
+    let sext_shader = build_valu_cs(&words);
+    if Host::new(false).is_err() && Host::new(true).is_err() {
+        eprintln!("no SM 6.6 host or WARP device; skipped execution");
+    } else {
+        // -1.0_f16 (0xBC00) + -0.0_f16 (0x8000) -> 0xBC00 sign-extended to 0xFFFF_BC00.
+        let cases = [[0x0000_0000, 0x0000_BC00, 0x0000_8000, 0]];
+        run_cases(&sext_shader, &cases, |backend, _, _, got| {
+            assert_eq!(got, 0xFFFF_BC00, "{backend}: SDWA sext WORD_0");
+        });
+    }
+
+    // Reserved dst_unused = 3 must be refused.
+    let mut bad = Vec::new();
+    bad.push(s_mov_b32(5, 0x80));
+    bad.extend_from_slice(&s_load_dwordx4(8, 4));
+    bad.extend_from_slice(&sdwa_add_f16(3));
+    bad.extend_from_slice(&buffer_store_dword(1, 8, 0));
+    bad.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: bad.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    assert!(
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .is_err(),
+        "reserved SDWA dst_unused=3 must be refused"
+    );
+}

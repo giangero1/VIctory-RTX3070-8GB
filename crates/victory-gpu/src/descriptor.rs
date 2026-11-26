@@ -321,15 +321,16 @@ fn changed_slots(
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
+/// `heap`, if that heap is still there, and `id` says it is the one that
+/// took them ([crate::descriptor::host::HostHeap::id]).
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(first, n);
+        host.release(id, first, n);
     }
 }
 
@@ -879,6 +880,69 @@ pub(crate) fn make_waiting() {
             }
         }
     }
+}
+
+/// Unmakes shader-visible title slots and clears untaken dynamic slots that
+/// retain any host resource pointer in `victims`, retiring all released COM
+/// references outside every lock and returning `(unmade_slots, shader_resources)`
+/// registered in [`WAITING`]. Call only under `Host::submitted` when no GPU
+/// submission is in flight.
+#[cfg(windows)]
+pub(crate) fn evict_kept_resources(
+    victims: &std::collections::HashSet<usize>,
+    frame: u64,
+    cooldown_frames: u64,
+) -> (usize, Vec<usize>) {
+    if victims.is_empty() {
+        return (0, Vec::new());
+    }
+    let mut removed = Vec::new();
+    let mut waits: Vec<(usize, u64)> = Vec::new();
+    let mut unmade = 0usize;
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: registered heaps are live (removed under write lock in `Drop`).
+            let heap = unsafe { &*(at as *const Heap) };
+            let Some(Some(host)) = heap.host.get() else {
+                continue;
+            };
+            let mut shader_slots = Vec::new();
+            unmade += host.evict_kept(
+                victims,
+                frame,
+                cooldown_frames,
+                &mut removed,
+                &mut shader_slots,
+            );
+            for (resource, index) in shader_slots {
+                if let Some(handle) = heap.handle(index) {
+                    waits.push((resource, handle));
+                }
+            }
+        }
+    }
+    let mut resources = Vec::new();
+    if !waits.is_empty() {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        for (resource, handle) in waits {
+            let slots = waiting.entry(resource).or_default();
+            if !slots.contains(&handle) {
+                slots.push(handle);
+            }
+            if !resources.contains(&resource) {
+                resources.push(resource);
+            }
+        }
+    }
+    if !removed.is_empty() {
+        if crate::host::submissions_in_flight() == 0 {
+            drop(removed);
+        } else {
+            crate::host::retire(removed);
+        }
+    }
+    (unmade, resources)
 }
 
 fn record(handle: u64, view: View) {

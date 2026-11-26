@@ -6,12 +6,18 @@
 //! reads it through a table and finds the slot changed.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
+
+/// Each host heap's identity, handed out in order: a range of dynamic slots
+/// is given back to the heap that took it, and a heap made later at the same
+/// address is not that heap ([`HostHeap::release`]).
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A set of a heap's slots, a bit for each: no lock.
 struct Slots(Vec<std::sync::atomic::AtomicU64>);
@@ -528,9 +534,23 @@ impl Pools {
         }
         given
     }
+
+    fn is_taken(&self, at: usize) -> bool {
+        if self.shards.is_empty() {
+            return true;
+        }
+        let shard = (at / self.size).min(self.shards.len() - 1);
+        let local = at - shard * self.size;
+        let pool = self.shards[shard].lock().unwrap_or_else(|e| e.into_inner());
+        pool.taken.get(local).copied().unwrap_or(true)
+    }
 }
 
 pub(crate) struct HostHeap {
+    /// A set of a heap's slots written since [`HostHeap::stale_changes`]
+    /// last ran, or `None` when the heap is not a view heap.
+    /// (Added for `NEXT_ID` / dynamic identity tracking alongside `placed`.)
+    id: u64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
@@ -1272,6 +1292,31 @@ impl TextureQueue {
         }
     }
 
+    /// Re-queues an evicted non-tabled texture slot until `due` without adding
+    /// it to `self.held` (so [`TextureQueue::room`] on the next frame cannot
+    /// cancel the anti-thrash cooldown) and without bumping `self.writes`.
+    fn hold_evicted(&mut self, index: u32, frame: u64, due: u64) {
+        self.held.remove(&index);
+        match self.slots.get_mut(&index) {
+            Some(w) => {
+                w.due = w.due.max(due);
+            }
+            None => {
+                self.slots.insert(
+                    index,
+                    Waiting {
+                        due,
+                        written: frame,
+                        write: 0,
+                        looks: 0,
+                        mapped: 0,
+                        checked: (0, 0, 0, 0, 0),
+                    },
+                );
+            }
+        }
+    }
+
     /// The card has room again at `frame`: the slots held back for lack of
     /// it are due now, as if they had never been held. Returns how many.
     fn room(&mut self, frame: u64) -> usize {
@@ -1678,6 +1723,7 @@ impl HostHeap {
             .flatten();
         let total_slots = (count + extra) as usize;
         let h = HostHeap {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             heap,
             cpu,
             step,
@@ -1824,6 +1870,109 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// This heap's identity ([`NEXT_ID`]): dynamic slots are given back only
+    /// to it, never to a heap made later at the same address.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Nulls title-mirrored slots and clears untaken dynamic slots that retain
+    /// any raw `ID3D12Resource` pointer in `victims`, appending removed COM
+    /// references to `removed` so the caller drops them outside all locks.
+    /// Call only when no GPU submission is in flight.
+    pub(crate) fn evict_kept(
+        &self,
+        victims: &std::collections::HashSet<usize>,
+        frame: u64,
+        cooldown_frames: u64,
+        removed: &mut Vec<ID3D12Resource>,
+        shader_slots: &mut Vec<(usize, u32)>,
+    ) -> usize {
+        use windows::core::Interface;
+        if self.sampler || victims.is_empty() {
+            return 0;
+        }
+        let mut unmade = 0usize;
+        let mut evicted_title: Vec<(u32, u64)> = Vec::new();
+        for (piece_idx, piece) in self.kept.iter().enumerate() {
+            let mut kept = piece.lock().unwrap_or_else(|e| e.into_inner());
+            for (at, slot) in kept.iter_mut().enumerate() {
+                let index = (at as u32) * (KEPT_PIECES as u32) + (piece_idx as u32);
+                if index >= self.count {
+                    break;
+                }
+                if slot
+                    .as_ref()
+                    .is_some_and(|res| victims.contains(&(res.as_raw() as usize)))
+                {
+                    let _held = self.made.lock(index);
+                    let key = self.made.get(index).unwrap_or(0);
+                    self.made.set(index, 0);
+                    if let Some(old) = slot.take() {
+                        removed.push(old);
+                        evicted_title.push((index, key));
+                    }
+                }
+            }
+        }
+        let mut rehold: Vec<u32> = Vec::new();
+        for (index, key) in evicted_title {
+            unmade += 1;
+            let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
+            match &view {
+                Some(v) => null_for(v, self.cpu(index)),
+                None => null_view(self.cpu(index)),
+            }
+            if let Some(View::Shader(r, _)) = &view {
+                shader_slots.push((*r, index));
+            }
+            let is_texture = match &view {
+                Some(View::Placed(false, res, _)) => res[0] != 1,
+                Some(View::Shader(r, _)) => {
+                    crate::resource::buffer_bytes(*r as crate::object::This).is_none()
+                }
+                _ => false,
+            };
+            if is_texture && !self.tabled_lately(index, frame) {
+                rehold.push(index);
+            }
+        }
+        if !rehold.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let due = frame.saturating_add(cooldown_frames);
+            for index in rehold {
+                textures.hold_evicted(index, frame, due);
+            }
+        }
+        if self.dynamic > 0 {
+            let total = self.count + self.dynamic;
+            for (piece_idx, piece) in self.kept.iter().enumerate() {
+                let mut kept = piece.lock().unwrap_or_else(|e| e.into_inner());
+                let first_at = (self.count.saturating_sub(piece_idx as u32)).div_ceil(KEPT_PIECES as u32) as usize;
+                for (offset, slot) in kept.iter_mut().enumerate().skip(first_at) {
+                    let index = (offset as u32) * (KEPT_PIECES as u32) + (piece_idx as u32);
+                    if index >= total {
+                        break;
+                    }
+                    let dyn_idx = (index - self.count) as usize;
+                    if self.pool.is_taken(dyn_idx) {
+                        continue;
+                    }
+                    if slot
+                        .as_ref()
+                        .is_some_and(|res| victims.contains(&(res.as_raw() as usize)))
+                        && let Some(old) = slot.take()
+                    {
+                        null_view(self.cpu(index));
+                        removed.push(old);
+                        unmade += 1;
+                    }
+                }
+            }
+        }
+        unmade
     }
 
     /// The underlying D3D12 descriptor heap.
@@ -2774,10 +2923,13 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned), if they were taken by this heap: `id` is [`HostHeap::id`]'s.
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
+    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+        if id != self.id {
+            return;
+        }
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
@@ -5588,6 +5740,31 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_slots_are_given_back_only_to_the_heap_that_took_them() {
+        let Some(a) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let Some(b) = HostHeap::new(false, 4) else {
+            return;
+        };
+        assert_ne!(a.id(), b.id());
+        let first = a.dynamic(2).expect("two dynamic slots");
+        let free = a.free.load(Ordering::Relaxed);
+        a.release(b.id(), first, 2);
+        assert_eq!(
+            a.free.load(Ordering::Relaxed),
+            free,
+            "another heap's identity gave the range back"
+        );
+        a.release(a.id(), first, 2);
+        assert_eq!(
+            a.free.load(Ordering::Relaxed),
+            free + 2,
+            "their own heap did not get the range back"
+        );
+    }
+
+    #[test]
     fn dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
@@ -5597,7 +5774,7 @@ mod tests {
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
-        heap.release(a, 50);
+        heap.release(heap.id(), a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }

@@ -48,6 +48,8 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
+    /// Atomic mirror of the highest value signalled on `fence`.
+    last_signalled: std::sync::atomic::AtomicU64,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
     rtv_size: u32,
@@ -81,6 +83,12 @@ static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Submissions started and not finished yet: lists the card may still be
+/// running, which read the view heap's slots as they run.
+pub(crate) fn submissions_in_flight() -> u64 {
+    STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed))
+}
 
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
@@ -356,6 +364,19 @@ fn reaper() {
             );
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn flush_reaper_for_test() {
+    struct SyncDrop(std::sync::mpsc::SyncSender<()>);
+    impl Drop for SyncDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    reap(vec![Retired(Box::new(SyncDrop(tx)))]);
+    let _ = rx.recv();
 }
 
 /// Whether descriptor slots rewritten with the same object drop the old COM ref
@@ -1073,6 +1094,7 @@ fn create() -> windows::core::Result<Host> {
             reserved_windows: crate::reserved_windows::Pool::default(),
             fence,
             submitted: Mutex::new(0),
+            last_signalled: std::sync::atomic::AtomicU64::new(0),
             event,
             rtvs,
             rtv_size,
@@ -3730,7 +3752,7 @@ mod fill_ahead {
     /// every present that waits).
     const KEEP: u64 = 16;
     /// Pieces held back (fills reading them wait) before all fills wait.
-    const HELD_MAX: usize = 8;
+    const HELD_MAX: usize = 64;
 
     /// More than `HELD_MAX` pieces had a miss: every fill waits.
     static WAIT: AtomicBool = AtomicBool::new(false);
@@ -6659,6 +6681,7 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    self.last_signalled.store(*submitted, Ordering::Release);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     let wait = frame_why::span(Phase::WaitFence);
@@ -7072,6 +7095,9 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
+        if !behind {
+            crate::resource::evict_if_pressured();
+        }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
@@ -7154,18 +7180,33 @@ impl Host {
             settled += settling.elapsed();
         }
         let card = self.card_before(runs, flown, *submitted);
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
-        }
+        // A title list can leave a buffer promoted to COPY_DEST. Buffers
+        // decay to COMMON between ExecuteCommandLists calls, so submit
+        // the compare separately before signalling this submission's fence.
+        let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|list| {
+            let at = lists.len();
+            lists.push(Some(list));
+            at
+        });
         drop(prepare);
         let prepared = std::time::Instant::now();
         if late {
-            *submitted += 1;
+            let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
+            let frame = crate::frame::current();
+            let next_fence = *submitted + 1;
+            for list in runs {
+                list.stamp_textures(frame, next_fence);
+            }
+            *submitted = next_fence;
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                self.queue.ExecuteCommandLists(&lists);
+                self.queue.ExecuteCommandLists(lists);
+                if !compare.is_empty() {
+                    self.queue.ExecuteCommandLists(compare);
+                }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            self.last_signalled.store(*submitted, Ordering::Release);
             self.card_sent();
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -7190,6 +7231,7 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
+        let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
@@ -7199,21 +7241,34 @@ impl Host {
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
         } else {
-            vec![&lists[..]]
+            vec![lists]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [lists];
         submitting(2, runs.len());
+        let frame = crate::frame::current();
         for (i, group) in groups.iter().enumerate() {
-            *submitted += 1;
+            let next_fence = *submitted + 1;
+            if groups.len() == runs.len() {
+                runs[i].stamp_textures(frame, next_fence);
+            } else {
+                for list in runs {
+                    list.stamp_textures(frame, next_fence);
+                }
+            }
+            *submitted = next_fence;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
+                if i + 1 == groups.len() && !compare.is_empty() {
+                    self.queue.ExecuteCommandLists(compare);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
+                    .map(|()| self.last_signalled.store(*submitted, Ordering::Release))
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 match waited {
                     Ok(()) => {
@@ -7946,6 +8001,14 @@ impl HostList {
             crate::shot::leaves(&self.list, std::ptr::from_ref(self) as usize, Some(self), None, &copy, before, wanted);
         }
         Some((texture, before))
+    }
+
+    /// Stamps `frame` and `fence` onto every host texture this list holds.
+    pub(crate) fn stamp_textures(&self, frame: u64, fence: u64) {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, _, copy) in states.values() {
+            copy.note_submitted(frame, fence);
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -9867,6 +9930,45 @@ impl Host {
     /// given memory ahead of the list that uploads them).
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
+    }
+
+    pub(crate) fn completed_fence(&self) -> u64 {
+        // SAFETY: a plain fence query.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    pub(crate) fn last_signalled_fence(&self) -> u64 {
+        self.last_signalled.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fence(&self) -> &ID3D12Fence {
+        &self.fence
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_submit_lock_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_fenced_for_test(&self, list: &HostList, release_states: bool) -> u64 {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let next = *submitted + 1;
+        list.stamp_textures(crate::frame::current(), next);
+        if release_states {
+            list.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        *submitted = next;
+        let cmd: Option<ID3D12CommandList> = list.list.cast().ok();
+        // SAFETY: closed list and our fence, under `submitted`.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[cmd]);
+            self.queue.Signal(&self.fence, next).expect("signal host fence");
+        }
+        self.last_signalled.store(next, Ordering::Release);
+        next
     }
 
     /// A buffer in the upload heap, mapped for writing.
