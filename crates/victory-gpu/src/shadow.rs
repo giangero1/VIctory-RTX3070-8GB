@@ -3263,6 +3263,7 @@ pub(crate) fn let_go_idle() {
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
+        tables_changed();
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -3445,6 +3446,11 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // Every declaration, before the cases below that return: the sanitizer must see them all.
+        if crate::indirect::after_writer() {
+            let end = address.saturating_add(len.min(self.left(address)));
+            list.with_san(|s| s.wrote(address as usize, end as usize));
+        }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4887,6 +4893,7 @@ fn buffers_shared() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize)
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    tables_changed();
     buffers().insert(
         (start, resource),
         Entry {
@@ -4899,6 +4906,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     buffers().remove(&(start, resource));
+    tables_changed();
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -4939,6 +4947,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    if n > 0 {
+        tables_changed();
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }
@@ -5015,7 +5026,88 @@ fn exact_for(range: Option<&ExactRange<'_>>, offset: u64) -> Option<Arc<Shadow>>
     exact(start, bytes)
 }
 
+/// Counts the changes of the tables [`lookup`] reads that can change what an
+/// ask finds: a buffer registered or released, a copy taken out of a table,
+/// a window made. A thread's remembered answers ([`FOUND`]) are from one
+/// count.
+static TABLES_CHANGED: AtomicU64 = AtomicU64::new(0);
+
+fn tables_changed() {
+    TABLES_CHANGED.fetch_add(1, Ordering::Release);
+}
+
+/// Since the last frame line: asks answered from a thread's own memory of
+/// them, and asks that went to the tables.
+pub(crate) static LOOKUPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a thread remembers what its asks found
+/// (`VICTORY_LOOKUP_CACHE=0`: every ask goes to the tables, as before).
+///
+/// Every bind of a draw asks for the host copy of each buffer it reads:
+/// under the tables' one lock, among the 64 buffers that start below the
+/// address, then, for memory outside buffers, under the windows' lock. The
+/// title's six recording threads spent 54 ms a frame there together in the
+/// prologue cell (`VICTORY_PROFILE`), and asked for the same ranges again
+/// and again. A thread now keeps what each ask (address, length, kind)
+/// found, weakly (a copy nothing else holds can still be let go), for as
+/// long as the tables have not changed ([`TABLES_CHANGED`]).
+fn lookup_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKUP_CACHE").is_none_or(|v| v != "0"))
+}
+
+/// The most asks a thread remembers before it starts again.
+const FOUND_MOST: usize = 8192;
+
+type Found = std::collections::HashMap<(u64, u64, bool), std::sync::Weak<Shadow>>;
+
+thread_local! {
+    /// What this thread's asks found, and the count of table changes they
+    /// are from.
+    static FOUND: std::cell::RefCell<(u64, Found)> = std::cell::RefCell::new((u64::MAX, Found::new()));
+}
+
 fn lookup(
+    address: u64,
+    len: u64,
+    any: bool,
+    range: Option<&ExactRange<'_>>,
+    caller: WindowCaller,
+) -> Option<(Arc<Shadow>, bool)> {
+    if !lookup_cache() || range.is_some() {
+        return lookup_tables(address, len, any, range, caller);
+    }
+    let changes = TABLES_CHANGED.load(Ordering::Acquire);
+    let found = FOUND.with(|f| {
+        let f = &mut *f.borrow_mut();
+        if f.0 != changes {
+            f.1.clear();
+            f.0 = changes;
+        }
+        f.1.get(&(address, len, any)).and_then(std::sync::Weak::upgrade)
+    });
+    if let Some(shadow) = found {
+        LOOKUPS[0].fetch_add(1, Ordering::Relaxed);
+        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+        return Some((shadow, false));
+    }
+    LOOKUPS[1].fetch_add(1, Ordering::Relaxed);
+    let (shadow, exact) = lookup_tables(address, len, any, range, caller)?;
+    if !exact && TABLES_CHANGED.load(Ordering::Acquire) == changes {
+        FOUND.with(|f| {
+            let f = &mut *f.borrow_mut();
+            if f.0 == changes {
+                if f.1.len() >= FOUND_MOST {
+                    f.1.clear();
+                }
+                f.1.insert((address, len, any), Arc::downgrade(&shadow));
+            }
+        });
+    }
+    Some((shadow, exact))
+}
+
+fn lookup_tables(
     address: u64,
     len: u64,
     any: bool,
@@ -5361,6 +5453,7 @@ fn loose(
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow, start);
         map.insert((start, len), shadow.clone());
+        tables_changed();
         return Some((shadow, false));
     }
     // View memory mapped page by page as one stretch of a section: map the
@@ -5372,6 +5465,7 @@ fn loose(
         if let Some(before) = map.insert((s_start, s_len), shadow.clone()) {
             crate::host::retire(before);
         }
+        tables_changed();
         return Some((shadow, false));
     }
     // In a GPU upload heap, if asked for and there is room: one buffer in

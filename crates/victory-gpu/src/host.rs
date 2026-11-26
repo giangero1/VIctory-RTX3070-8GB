@@ -2773,6 +2773,11 @@ struct Deferred {
     /// Buffer ranges declared written by shaders since the last title copy
     /// (host copy, address, bytes): declaring them again would change nothing.
     gpu_written: std::collections::HashSet<(usize, usize, usize)>,
+    /// (Neptune) Title memory the list's shaders may write, as declared so
+    /// far ([`HostList::defer_gpu_write`]): start and end.
+    gpu_ranges: Vec<(usize, usize)>,
+    /// (Neptune) What the list knows of its indirect records' safety (`VICTORY_CLAMP_AFTER_WRITER`).
+    san: crate::indirect::San,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -4519,6 +4524,39 @@ fn late_line(frames: f64) {
             );
         }
     }
+    {
+        let found = [0, 1].map(|i| crate::shadow::LOOKUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if found[0] + found[1] > 0.0 {
+            tracing::info!(
+                "asks for a buffer's host copy per frame: {:.0} answered from the asking thread's memory of them, {:.0} from the tables (VICTORY_LOOKUP_CACHE)",
+                found[0],
+                found[1]
+            );
+        }
+    }
+}
+
+/// Ranges shaders may have written in this frame or the two before (`VICTORY_INDIRECT_RAW=3`).
+static SHADER_WRITTEN: Mutex<Option<(u64, std::collections::HashMap<(usize, usize), u64>)>> = Mutex::new(None);
+
+fn note_shader_written(from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut written = SHADER_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, map) = written.get_or_insert_with(|| (frame, std::collections::HashMap::new()));
+    if *last != frame {
+        *last = frame;
+        map.retain(|_, f| *f + 2 >= frame);
+    }
+    map.insert((from, to), frame);
+}
+
+pub(crate) fn shader_written(address: usize, len: usize) -> bool {
+    let end = address.saturating_add(len);
+    let written = SHADER_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    written.as_ref().is_some_and(|(_, ranges)| ranges.keys().any(|&(from, to)| from < end && address < to))
 }
 
 #[cfg(test)]
@@ -8470,10 +8508,25 @@ impl HostList {
         }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) {
+            deferred.gpu_ranges.push((address, address.saturating_add(len)));
             deferred
                 .copies
                 .push(Step::GpuWrite(shadow.clone(), address, len));
         }
+        drop(deferred);
+        note_shader_written(address, address.saturating_add(len));
+    }
+
+    /// (Neptune) The list's record of which indirect records are clean (`crate::indirect::San`).
+    pub(crate) fn with_san<R>(&self, f: impl FnOnce(&mut crate::indirect::San) -> R) -> R {
+        f(&mut self.deferred().san)
+    }
+
+    /// (Neptune) Whether shaders of the list, as recorded so far, may write
+    /// title memory in `[address, address + len)`.
+    pub(crate) fn gpu_written(&self, address: usize, len: usize) -> bool {
+        let end = address.saturating_add(len);
+        self.deferred().gpu_ranges.iter().any(|&(from, to)| from < end && address < to)
     }
 
     /// The list records a quarantined stage of the structure builder: no
@@ -8600,7 +8653,8 @@ impl HostList {
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
                 MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
                 MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                for k in 0..3 {
+                crate::indirect::SAN[2].fetch_add(u64::from(words.add(5).read_volatile()), Ordering::Relaxed);
+                for k in 0..6 {
                     words.add(k).write_volatile(0);
                 }
             })));
@@ -8634,7 +8688,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 20].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -8675,7 +8729,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 8);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 20);
             self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -9798,6 +9852,34 @@ impl Meter {
             }
         }
         crate::shadow::back_line(frames);
+        {
+            let [passes, covered, empty, raw, fell] =
+                [0, 1, 2, 3, 4].map(|i| crate::indirect::SAN[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if passes + raw + fell > 0.0 {
+                tracing::info!(
+                    "sanitize after writers per frame (VICTORY_CLAMP_AFTER_WRITER=1): {passes:.0} passes over {covered:.0} records, {empty:.0} made empty; readers: {raw:.0} run raw, {fell:.0} fell back to the clamp"
+                );
+                let w = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| crate::indirect::WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "  fallback reasons per frame: {:.0} records seen first time, {:.0} not written in their list, no pass possible: {:.0} no sanitizer, {:.0} no budget buffer, {:.0} record outside copy/misaligned/over u32, {:.0} copy address misaligned, {:.0} no scratch; {:.0} pass done but record not clean",
+                    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]
+                );
+            }
+            let [dispatches, covered] = [0, 1].map(|i| crate::draw::CLAMPS[i].swap(0, Ordering::Relaxed) as f64);
+            if dispatches > 0.0 {
+                tracing::info!(
+                    "in-place clamp dispatches per frame: {:.0}, {:.1} records each (VICTORY_CLAMP_BATCH=1 batches them in windows; off: one record per dispatch)",
+                    dispatches / frames,
+                    covered / dispatches
+                );
+            }
+            let [ok, written, bad, unread] = [0, 1, 2, 3].map(|i| crate::draw::RAW3[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if ok + written + bad + unread > 0.0 {
+                tracing::info!(
+                    "VICTORY_INDIRECT_RAW=3 single draws per frame: {ok:.0} raw (record checked on the CPU), {written:.0} clamped (shaders may write the record), {bad:.0} clamped (record failed the check), {unread:.0} clamped (unreadable)"
+                );
+            }
+        }
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {

@@ -265,6 +265,52 @@ fn windows() -> bool {
 /// If no draw reads from a window opened that way before the next pass,
 /// the step is forgotten until a walk shows it again: a title that draws
 /// lone records all over a buffer gets what it had.
+/// (Neptune) `VICTORY_INDIRECT_RAW=3`: single draws and indexed draws whose
+/// record the CPU can read, that no shader has written in this frame or the
+/// two before, and that look sane run raw; every other indirect call goes the
+/// clamped way.
+fn raw_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_RAW").is_some_and(|v| v == "3"))
+}
+
+/// (Neptune) Single draws under `VICTORY_INDIRECT_RAW=3`, since the last frame
+/// line: drawn raw after CPU check, clamped because shaders may write the
+/// record, clamped because the record failed the check, clamped because
+/// unreadable.
+pub(crate) static RAW3: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// (Neptune) In-place clamp dispatches and records covered (`VICTORY_CLAMP_BATCH=1`).
+pub(crate) static CLAMPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// (Neptune) `VICTORY_CLAMP_BATCH=1`: in-place indirect clamps batched into
+/// windows when eligible.
+fn clamp_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_BATCH").is_some_and(|v| v == "1"))
+}
+
+/// (Neptune) Whether the record of a draw (`kind` 0) or indexed draw (1) at
+/// title address `at` asks for something that can run: counts up to 2^24
+/// (their product up to 2^26) and starts below 2^28. `None` if unreadable.
+fn record_sane(kind: u32, at: u64) -> Option<bool> {
+    let mut b = [0u8; 20];
+    let n = if kind == 1 { 20 } else { 16 };
+    if !crate::host::read_into(at as *const u8, &mut b[..n]) {
+        return None;
+    }
+    let w = |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+    const CAP: u32 = 1 << 24;
+    const START: u32 = 1 << 28;
+    let (count, instances) = (w(0), w(1));
+    let starts = if kind == 1 {
+        w(2).max((w(3) as i32).unsigned_abs()).max(w(4))
+    } else {
+        w(2).max(w(3))
+    };
+    Some(count <= CAP && instances <= CAP && u64::from(count) * u64::from(instances) <= 1 << 26 && starts < START)
+}
+
 fn jump_windows() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -3743,17 +3789,60 @@ impl State {
             None
         };
         let mut second = None;
+        if crate::indirect::after_writer() && matches!(kind, DRAW | INDEXED | MESH) && max == 1 && count.is_none() {
+            crate::indirect::learn(arguments as usize, kind);
+        }
+        let trusted = raw_guard() && matches!(kind, DRAW | INDEXED) && max == 1 && count.is_none() && {
+            let n = if kind == INDEXED { 20 } else { 16 };
+            let slot = if list.gpu_written(arguments as usize, n) || crate::host::shader_written(arguments as usize, n) {
+                1
+            } else {
+                match record_sane(kind, arguments) {
+                    Some(true) => 0,
+                    Some(false) => 2,
+                    None => 3,
+                }
+            };
+            RAW3[slot].fetch_add(1, Ordering::Relaxed);
+            slot == 0
+        };
+        let shape = crate::indirect::after_writer() && matches!(kind, DRAW | INDEXED | MESH) && max == 1 && count.is_none();
+        let written = shape && list.gpu_written(arguments as usize, len as usize);
+        let after_writer = !trusted && written && {
+            args.refresh(list, arguments, len);
+            let (safe, ran) = crate::indirect::sanitized(list, &args, arguments, kind);
+            if ran {
+                // The pass bound a compute pipeline and root signature of its own.
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+            safe
+        };
+        if shape && !trusted {
+            crate::indirect::SAN[if after_writer { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+            if !written {
+                crate::indirect::WHY[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
+        let (bounded, at) = if (trusted || after_writer) && matches!(kind, DRAW | INDEXED | MESH | DISPATCH) {
+            self.window = None;
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
+            (args.buffer.clone(), offset)
+        } else {
         let eligible = kind != DISPATCH
             && max == 1
             && count.is_none()
             && !p.stages.iter().any(|stage| stage.translated().stores);
-        let windowed = windows() && eligible;
+        let windowed = (windows() || clamp_batch()) && eligible;
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
         let first_on_list = list.first_use(WINDOW_USE);
@@ -3804,7 +3893,7 @@ impl State {
         } else {
             None
         };
-        let (bounded, at) = match (hit, gathered) {
+        match (hit, gathered) {
             (Some((scratch, at, step)), _) => {
                 // Diagnostics of windows: the record clamped again and
                 // compared (`crate::indirect::window_check`).
@@ -3908,6 +3997,10 @@ impl State {
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
                 };
+                if bounded.is_some() {
+                    CLAMPS[0].fetch_add(1, Ordering::Relaxed);
+                    CLAMPS[1].fetch_add(u64::from(records), Ordering::Relaxed);
+                }
                 let Some(bounded) = bounded else {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -3951,6 +4044,7 @@ impl State {
                 });
                 (bounded, 0)
             }
+        }
         };
         #[cfg(feature = "diagnostics")]
         {
