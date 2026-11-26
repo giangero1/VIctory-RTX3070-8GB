@@ -250,7 +250,7 @@ fn wave_ticket_prologue_runs_full_and_partial_waves_on_warp() {
         let byte = s.m.bin(e, Bin::Mul, flat, four);
         let lane = s.m.bin(e, Bin::URem, flat, width);
         let count = s.m.bin(e, Bin::Add, lane, one);
-        let handle = s.heap_handle_at(e, zero, false, false, (11 | 0x1000, 0), true);
+        let handle = s.heap_handle(e, zero, false, false, (11 | 0x1000, 0));
         let undef: V = s.m.undef(s.t.i32);
         s.op(
             e,
