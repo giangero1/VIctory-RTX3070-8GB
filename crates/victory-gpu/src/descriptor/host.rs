@@ -48,9 +48,14 @@ impl Slots {
 
     /// All slots currently in the set, in order.
     fn all(&self) -> Vec<u32> {
+        self.masked(u64::MAX)
+    }
+
+    /// Only the set slots selected by the same mask in each word.
+    fn masked(&self, mask: u64) -> Vec<u32> {
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
-            let v = bits.load(std::sync::atomic::Ordering::Acquire);
+            let v = bits.load(std::sync::atomic::Ordering::Acquire) & mask;
             if v != 0 {
                 Self::of(n, v, &mut out);
             }
@@ -1753,6 +1758,13 @@ impl HostHeap {
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         self.buffers.all()
+    }
+
+    /// Slots in one phase of a scan whose phase pattern repeats every word.
+    pub(crate) fn buffer_slots_in_phase(&self, phase: u64, phases: u64) -> Vec<u32> {
+        debug_assert!(64_u64.is_multiple_of(phases) && phase < phases);
+        let mask = (phase..64).step_by(phases as usize).fold(0, |mask, bit| mask | 1 << bit);
+        self.buffers.masked(mask)
     }
 
     /// The title slots whose buffer view was written, or went, since the

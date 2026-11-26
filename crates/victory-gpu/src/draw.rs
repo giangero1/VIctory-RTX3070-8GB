@@ -1752,8 +1752,8 @@ impl State {
         let started = std::time::Instant::now();
         // Per host heap: the host copy and range each slot's buffer view
         // reads, kept from pass to pass. Only the slots written since the
-        // last pass are looked at again (66,000+ slots a pass otherwise, 0.1 s
-        // at best); all of them every `RESCAN` passes (default 64, override via
+        // last pass and one phase of the live slots are looked at again.
+        // The initial scan is full, followed by one turn every `RESCAN` passes (default 64, override via
         // `VICTORY_HEAP_RESCAN_FRAMES`), because a view of a released resource
         // goes stale without a write, and a slot written before its memory had
         // a host copy is only made then.
@@ -1783,10 +1783,18 @@ impl State {
                 ranges: Ranges::new(),
                 spans: Spans::new(),
             });
-        let changed = host.buffer_changes();
-        let slots = if cache.passes.is_multiple_of(rescan) {
+        let mut changed = host.buffer_changes();
+        let full = cache.passes == 0 || !64_u64.is_multiple_of(rescan) && cache.passes.is_multiple_of(rescan);
+        let slots = if full {
             cache.ranges.clear();
             host.buffer_slots()
+        } else if 64_u64.is_multiple_of(rescan) {
+            let phase = cache.passes % rescan;
+            changed.extend(host.buffer_slots_in_phase(phase, rescan));
+            changed.extend(cache.ranges.keys().copied().filter(|&slot| u64::from(slot) % rescan == phase));
+            changed.sort_unstable();
+            changed.dedup();
+            changed
         } else {
             changed
         };
@@ -1796,7 +1804,7 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        let ranges_changed = !slots.is_empty();
+        let ranges_changed = full || !slots.is_empty();
         for &index in &slots {
             cache.ranges.remove(&index);
         }

@@ -5294,7 +5294,16 @@ impl Host {
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
-                            let mut runs: Vec<crate::shadow::CardSpan> = ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect();
+                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
+                            let join = rehash_runs();
+                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+                                match runs.last_mut() {
+                                    Some(last) if join && last.first == run.first && last.pieces == run.pieces => {
+                                        last.to = last.to.max(run.to);
+                                    }
+                                    _ => runs.push(run),
+                                }
+                            }
                             // What the merge went over, each piece once.
                             if let Some(stretches) = merged {
                                 runs.extend(crate::shadow::joined_piece_runs(
