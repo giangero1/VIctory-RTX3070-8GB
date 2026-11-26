@@ -1018,6 +1018,19 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
         .each(count, f);
 }
 
+/// Compare title pages on a pool that cannot run copy-back work while
+/// the submission holds the shadow's snapshot lock.
+pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static ViewPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("VICTORY_UNDER_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(6);
+        ViewPool::new("victory-under", threads.clamp(1, 16))
+    }).each(count, f);
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
