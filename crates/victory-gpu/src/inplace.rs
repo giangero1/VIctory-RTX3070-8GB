@@ -463,11 +463,13 @@ pub(crate) fn stretch(at: usize, end: usize, reach: usize) -> Option<(usize, usi
     }
     // And down from it.
     let (mut start, mut from) = (first, offset);
-    for (&a, &(n, s, o)) in v.views.range(low..first).rev() {
-        if a + n != start || s != section || o + n as u64 != from {
-            break;
+    if first > low {
+        for (&a, &(n, s, o)) in v.views.range(low..first).rev() {
+            if a + n != start || s != section || o + n as u64 != from {
+                break;
+            }
+            (start, from) = (a, o);
         }
-        (start, from) = (a, o);
     }
     let start_in = start.max(low);
     Some((start_in, stop.min(high), section, from + (start_in - start) as u64))
