@@ -103,6 +103,9 @@ struct Card {
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
     staging: ID3D12Resource,
+    /// Present only on sparse reserved loose windows. Requests from recording
+    /// threads become mappings under the direct-queue submission lock.
+    reserved: Option<Mutex<crate::reserved_windows::Backing>>,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -680,6 +683,9 @@ fn window_card_most() -> u64 {
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "diagnostics")]
+pub(crate) static RESERVED_WINDOW_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Whether windows that go to the card's memory are one buffer in a GPU
 /// upload heap, which the CPU fills directly (`VICTORY_WINDOW_UPLOAD=1`;
 /// off by default), where the device has such heaps
@@ -723,11 +729,11 @@ fn window_upload_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+fn window_card_for_with<T>(size: u64, allocate: impl FnOnce(&crate::host::Host) -> Option<T>) -> Option<T> {
     if !window_card_room(size, "on the card:") {
         return None;
     }
-    let buffer = host()?.uav_buffer(size);
+    let buffer = host().and_then(allocate);
     if buffer.is_none() {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -780,6 +786,8 @@ fn window_card_room(size: u64, how: &str) -> bool {
     true
 }
 
+type CardDirty = Vec<(Arc<Shadow>, Vec<(usize, usize)>)>;
+
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order and joined where
 /// they touch. The ranges are taken: the caller copies them to the card's
@@ -791,12 +799,10 @@ fn window_card_room(size: u64, how: &str) -> bool {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(host: &crate::host::Host, sent_as: u64) -> windows::core::Result<CardDirty> {
     let queued = std::mem::take(&mut *CARD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
     let mut out = Vec::with_capacity(queued.len());
-    if queued.is_empty() {
-        return out;
-    }
+    let mut failure = None;
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     for at in queued {
         let shadow = CARDED.lock().unwrap_or_else(|e| e.into_inner()).get(&at).and_then(std::sync::Weak::upgrade);
@@ -806,7 +812,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(c) = shadow.card.as_ref() else {
             continue;
         };
-        let ranges = {
+        let mut ranges = {
             let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
             // Under `dirty`'s lock: a change after this queues the copy again.
             c.queued.store(false, Ordering::Release);
@@ -818,11 +824,18 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             }
             ranges
         };
+        if let Some(reserved) = &c.reserved {
+            let mut backing = reserved.lock().unwrap_or_else(|e| e.into_inner());
+            match host.map_window_tiles(&mut backing, &shadow.buffer) {
+                Ok(new_tiles) => ranges.extend(new_tiles),
+                Err(error) => failure = Some(error),
+            }
+        }
         if !ranges.is_empty() {
             out.push((shadow, joined(ranges)));
         }
     }
-    out
+    failure.map_or(Ok(out), Err)
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -2948,6 +2961,10 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             if window {
+                #[cfg(feature = "diagnostics")]
+                if card.reserved.is_some() {
+                    RESERVED_WINDOW_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3296,7 +3313,18 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.refresh_with_source(list, address, len, crate::reserved_windows::RequestSource::Refresh);
+    }
+
+    pub(crate) fn refresh_with_source(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        source: crate::reserved_windows::RequestSource,
+    ) {
         let len = len.min(self.start + self.len - address);
+        self.require_gpu_offsets(address.saturating_sub(self.start), (address + len).saturating_sub(self.start), source);
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -3355,6 +3383,8 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // The first write also causes the host to hash the whole copy.
+        self.require_full_gpu_backing(crate::reserved_windows::RequestSource::GpuWrite);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -4362,6 +4392,20 @@ impl Shadow {
         self.card.is_some()
     }
 
+    pub(crate) fn has_reserved_backing(&self) -> bool {
+        self.card.as_ref().is_some_and(|card| card.reserved.is_some())
+    }
+
+    pub(crate) fn require_gpu_offsets(&self, from: u64, to: u64, source: crate::reserved_windows::RequestSource) {
+        if let Some(backing) = self.card.as_ref().and_then(|card| card.reserved.as_ref()) {
+            backing.lock().unwrap_or_else(|e| e.into_inner()).request(from.min(self.len) as usize, to.min(self.len) as usize, source);
+        }
+    }
+
+    pub(crate) fn require_full_gpu_backing(&self, source: crate::reserved_windows::RequestSource) {
+        self.require_gpu_offsets(0, self.len, source);
+    }
+
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
     /// card's side before the next submission.
     fn card_changed(&self, from: usize, to: usize) {
@@ -4371,6 +4415,7 @@ impl Shadow {
         if from >= to {
             return;
         }
+        self.require_gpu_offsets(from as u64, to as u64, crate::reserved_windows::RequestSource::Dirty);
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         match dirty.last_mut() {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
@@ -4705,7 +4750,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false, None).map(|(shadow, _)| shadow)
+    lookup(address, len, false, None, WindowCaller::SizedLookup).map(|(shadow, _)| shadow)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -4730,7 +4775,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true, None).map(|(shadow, _)| shadow)
+    lookup(address, len, true, None, WindowCaller::Geometry).map(|(shadow, _)| shadow)
 }
 
 type ExactRange<'a> = dyn Fn(u64) -> Option<(u64, u64)> + 'a;
@@ -4752,7 +4797,7 @@ pub(crate) fn find_or_exact(
             None => (shadow, false),
         });
     }
-    lookup(address, len, false, Some(&range))
+    lookup(address, len, false, Some(&range), WindowCaller::DescriptorCreate)
 }
 
 fn exact_for(range: Option<&ExactRange<'_>>, offset: u64) -> Option<Arc<Shadow>> {
@@ -4765,6 +4810,7 @@ fn lookup(
     len: u64,
     any: bool,
     range: Option<&ExactRange<'_>>,
+    caller: WindowCaller,
 ) -> Option<(Arc<Shadow>, bool)> {
     let end = address.checked_add(len.max(1))?;
     // The copy is there for nearly every ask: found under the shared lock.
@@ -4777,7 +4823,7 @@ fn lookup(
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any, range);
+                return loose(address, end, len <= 1, any, range, caller);
             }
         }
     }
@@ -4790,7 +4836,7 @@ fn lookup(
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any, range);
+        return loose(address, end, len <= 1, any, range, caller);
     };
     let entry = map.get_mut(&key)?;
     if let Some(own) = exact_for(range, address - key.0) {
@@ -4825,6 +4871,7 @@ fn lookup(
                 crate::census::copy_made(key.0, len);
                 let card = Card {
                     staging: buffer,
+                    reserved: None,
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
@@ -4998,12 +5045,34 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 /// Read shared by the asks that find their window there, as [`BUFFERS`] is.
 static LOOSE: RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = RwLock::new(BTreeMap::new());
 
+/// The caller that first allocates a loose window, or reuses one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WindowCaller {
+    RootView,
+    RootCbv,
+    Geometry,
+    Indirect,
+    DescriptorCreate,
+    BindlessBuffer,
+    TableBuffer,
+    ShaderAddress,
+    SizedLookup,
+    Validation,
+    #[cfg(any(feature = "diagnostics", test))]
+    Diagnostic,
+}
+
+pub(crate) fn find_with_caller(address: u64, len: u64, caller: WindowCaller) -> Option<Arc<Shadow>> {
+    lookup(address, len, false, None, caller).map(|(shadow, _)| shadow)
+}
+
 fn loose(
     address: u64,
     end: u64,
     unsized_ask: bool,
     any: bool,
     range: Option<&ExactRange<'_>>,
+    caller: WindowCaller,
 ) -> Option<(Arc<Shadow>, bool)> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -5033,13 +5102,26 @@ fn loose(
         }
     };
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
+    let note = |shadow: &Shadow, win_start: u64| {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         shadow.asked[0].fetch_min(address, Ordering::Relaxed);
         shadow.asked[1].fetch_max(end, Ordering::Relaxed);
         if unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
+        if matches!(caller, WindowCaller::RootCbv) {
+            // The aligned binding refreshes at most 64 KiB. A scratch CBV
+            // reads title memory directly and needs no GPU tiles here.
+            return;
+        }
+        if unsized_ask || matches!(caller, WindowCaller::RootView | WindowCaller::ShaderAddress) {
+            // These bindings can address bytes outside their nominal range.
+            shadow.require_full_gpu_backing(if matches!(caller, WindowCaller::ShaderAddress) { crate::reserved_windows::RequestSource::ShaderAddress } else { crate::reserved_windows::RequestSource::RootOrUnsized });
+        } else if !matches!(caller, WindowCaller::DescriptorCreate) {
+            shadow.require_gpu_offsets(address - win_start, end - win_start, crate::reserved_windows::RequestSource::SizedLookup);
+        }
+        // A sized descriptor lookup only chooses a backing. The descriptor
+        // builder requests its final footprint before publishing the view.
     };
     // A window that is there (nearly every ask): under the shared lock.
     {
@@ -5049,7 +5131,7 @@ fn loose(
             return Some((own, true));
         }
         if let Some(shadow) = map.get(&(start, len)) {
-            note(shadow);
+            note(shadow, start);
             return Some((shadow.clone(), false));
         }
     }
@@ -5060,14 +5142,14 @@ fn loose(
         return Some((own, true));
     }
     if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
+        note(shadow, start);
         return Some((shadow.clone(), false));
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::inplace::place_for(start, len, true) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
+        note(&shadow, start);
         map.insert((start, len), shadow.clone());
         return Some((shadow, false));
     }
@@ -5076,7 +5158,7 @@ fn loose(
     // turns it off).
     if let Some((s_start, s_len, shadow)) = through_another_view(address, end) {
         let shadow = Arc::new(shadow);
-        note(&shadow);
+        note(&shadow, s_start);
         if let Some(before) = map.insert((s_start, s_len), shadow.clone()) {
             crate::host::retire(before);
         }
@@ -5092,19 +5174,44 @@ fn loose(
         shadow.window = true;
         shadow.uploaded = len;
         let shadow = Arc::new(shadow);
-        note(&shadow);
+        note(&shadow, start);
         map.insert((start, len), shadow.clone());
         return Some((shadow, false));
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let sparse_candidate = !unsized_ask && matches!(caller, WindowCaller::DescriptorCreate);
+    let mut sparse = None;
+    let on_card = window_card_for_with(len, |host| {
+        if sparse_candidate && host.reserved_window_buffers() {
+            match crate::reserved_windows::Backing::new(&host.device, len) {
+                Ok((buffer, backing)) => {
+                    sparse = Some(backing);
+                    return Some(buffer);
+                }
+                Err(error) => tracing::warn!(%error, len, "reserved buffer unavailable; using a committed buffer"),
+            }
+        }
+        host.uav_buffer(len)
+    });
+    let Some((buffer, data)) = host().and_then(|h| h.shared_buffer(len)) else {
+        if on_card.is_some() {
+            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        }
+        return None;
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+            let reserved = sparse.map(Mutex::new);
+            #[cfg(feature = "diagnostics")]
+            if reserved.is_some() {
+                RESERVED_WINDOW_BYTES.fetch_add(len, Ordering::Relaxed);
+            }
             let card = Card {
                 staging: buffer,
+                reserved,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -5130,7 +5237,7 @@ fn loose(
     if shadow.card.is_some() {
         note_carded(&shadow);
     }
-    note(&shadow);
+    note(&shadow, start);
     map.insert((start, len), shadow.clone());
     Some((shadow, false))
 }
@@ -5446,6 +5553,7 @@ mod card_merge_tests {
             let mut shadow = Shadow::new(buffer.clone(), side.as_mut_ptr(), 0, title.as_ptr() as u64, LEN as u64);
             shadow.card = Some(Card {
                 staging: staging.clone(),
+                reserved: None,
                 before: Mutex::new(None),
                 dirty: Mutex::default(),
                 sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)]),
@@ -5490,6 +5598,7 @@ mod card_merge_tests {
             let mut shadow = Shadow::new(buffer.clone(), side.as_mut_ptr(), 0, title.as_ptr() as u64, LEN as u64);
             shadow.card = Some(Card {
                 staging: staging.clone(),
+                reserved: None,
                 before: Mutex::new(None),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
