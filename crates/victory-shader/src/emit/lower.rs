@@ -5966,7 +5966,7 @@ impl<'a> Lower<'a> {
             "min_u32" => Some(Rmw::UMin),
             "max_u32" => Some(Rmw::UMax),
             "wrxchg_b32" => Some(Rmw::Xchg),
-            "cmpst_b32" | "max_f32" | "min_f32" => None,
+            "cmpst_b32" | "max_f32" | "min_f32" | "rsub_u32" | "mskor_b32" | "inc_u32" | "dec_u32" => None,
             _ => return Err("an LDS operation"),
         };
         let v0 = self.vgprs(inst, data.first().ok_or("an LDS atomic")?, 1)?[0];
@@ -5987,6 +5987,46 @@ impl<'a> Lower<'a> {
         } {
             let at = self.begin_guarded(guard);
             let r = self.lds_float_min_max(p, v0, max);
+            let r = self.end_guarded(at, &[(r, outside)])[0];
+            if let Some(reg) = dst_reg {
+                self.write(inst, Reg::V(reg), r, None);
+            }
+            return Ok(());
+        }
+        if matches!(op.as_str(), "rsub_u32" | "mskor_b32" | "inc_u32" | "dec_u32") {
+            let mask_value = if op == "mskor_b32" {
+                Some(v1.ok_or("an LDS masked OR")?)
+            } else {
+                None
+            };
+            let at = self.begin_guarded(guard);
+            let r = self.lds_rmw_loop(p, |l, old| {
+                let c = l.cur;
+                let zero = l.s.m.i32(0);
+                let one = l.s.m.i32(1);
+                match op.as_str() {
+                    "inc_u32" => {
+                        let wrap = l.s.m.cmp(c, pred::IUGE, old, v0);
+                        let next = l.s.m.bin(c, Bin::Add, old, one);
+                        l.s.m.select(c, wrap, zero, next)
+                    }
+                    "dec_u32" => {
+                        let empty = l.s.m.cmp(c, pred::EQ, old, zero);
+                        let above = l.s.m.cmp(c, pred::IUGT, old, v0);
+                        let wrap = l.s.m.bin(c, Bin::Or, empty, above);
+                        let next = l.s.m.bin(c, Bin::Sub, old, one);
+                        l.s.m.select(c, wrap, v0, next)
+                    }
+                    "rsub_u32" => l.s.m.bin(c, Bin::Sub, v0, old),
+                    "mskor_b32" => {
+                        let ones = l.s.m.i32(u32::MAX);
+                        let clear = l.s.m.bin(c, Bin::Xor, v0, ones);
+                        let keep = l.s.m.bin(c, Bin::And, old, clear);
+                        l.s.m.bin(c, Bin::Or, keep, mask_value.unwrap())
+                    }
+                    _ => unreachable!(),
+                }
+            });
             let r = self.end_guarded(at, &[(r, outside)])[0];
             if let Some(reg) = dst_reg {
                 self.write(inst, Reg::V(reg), r, None);

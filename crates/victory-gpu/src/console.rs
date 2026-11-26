@@ -32,6 +32,15 @@ impl Console {
             Console::SeriesS => "Xbox Series S",
         }
     }
+
+    /// The GPU's pipe configuration, which the addresses of the XOR swizzle
+    /// modes follow (textures the title's CPU reads or writes in one).
+    pub const fn pipes(self) -> victory_formats::texture::Pipes {
+        match self {
+            Console::SeriesX => victory_formats::texture::Pipes::SERIES_X,
+            Console::SeriesS => victory_formats::texture::Pipes::SERIES_S,
+        }
+    }
 }
 
 static SERIES_S: AtomicBool = AtomicBool::new(false);
