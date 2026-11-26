@@ -162,11 +162,11 @@ fn shared_budget() -> bool {
 }
 
 /// Whether one pipeline is waited for at most one budget over the whole run,
-/// not one budget every frame. On by default; `VICTORY_PIPELINE_WAIT_ONCE=0`
-/// waits as before.
+/// not one budget every frame. Off by default; `VICTORY_PIPELINE_WAIT_ONCE=1`
+/// gives up on slow pipelines after one budget.
 fn wait_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_some_and(|v| v == "1"))
 }
 
 /// Waits for `p` while frame `frame` has budget left.

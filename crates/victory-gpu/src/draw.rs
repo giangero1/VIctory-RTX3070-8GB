@@ -3122,14 +3122,8 @@ impl State {
         unknown_write: bool,
         compute: bool,
     ) {
-        let writes = |u: &UsedResource| -> bool {
-            if unknown_write {
-                return true;
-            }
-            used.iter()
-                .position(|x| std::ptr::eq(x, u))
-                .and_then(|i| written.get(i).copied())
-                .unwrap_or(true)
+        let writes_at = |i: usize| -> bool {
+            unknown_write || written.get(i).copied().unwrap_or(true)
         };
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         let mut fresh = Slots::default();
@@ -3172,9 +3166,9 @@ impl State {
                 fresh.insert(u.slot);
             }
         }
-        for u in used.iter().filter(tables) {
+        for (i, u) in used.iter().enumerate().filter(|(_, u)| tables(u)) {
             if !fresh.contains(u.slot) {
-                BINDING_WRITES.set(writes(u));
+                BINDING_WRITES.set(writes_at(i));
                 self.table_entry(list, u, compute);
             }
         }
@@ -3184,10 +3178,10 @@ impl State {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
-            let entries: Vec<&UsedResource> = used
+            let entries: Vec<(usize, &UsedResource)> = used
                 .iter()
-                .filter(tables)
-                .filter(|u| u.slot == slot)
+                .enumerate()
+                .filter(|(_, u)| tables(u) && u.slot == slot)
                 .collect();
             let Some(heap) = self.heap_of(table) else {
                 continue;
@@ -3216,7 +3210,7 @@ impl State {
             selected.dedup();
             let n = entries
                 .iter()
-                .map(|u| u.table_offset_dwords / 8)
+                .map(|(_, u)| u.table_offset_dwords / 8)
                 .chain(selected.last().copied())
                 .chain(half.iter().filter(|&&(s, _)| s == slot).map(|&(_, at)| at / 8))
                 .max()
@@ -3240,15 +3234,15 @@ impl State {
                         .all(|(k, r)| *r == record(table, k as u32))
             });
             if let Some(&Fresh { first, .. }) = same {
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                for &(i, u) in entries.iter().filter(|(_, u)| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        BINDING_WRITES.set(writes(u));
+                        BINDING_WRITES.set(writes_at(i));
                         readable(list, u.kind, &view);
                     }
                 }
                 for k in selected {
-                    if entries.iter().any(|u| u.table_offset_dwords / 8 == k) {
+                    if entries.iter().any(|(_, u)| u.table_offset_dwords / 8 == k) {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
@@ -3296,8 +3290,8 @@ impl State {
                 {
                     let kind = entries
                         .iter()
-                        .find(|u| u.table_offset_dwords / 8 == k)
-                        .map(|u| u.kind)
+                        .find(|(_, u)| u.table_offset_dwords / 8 == k)
+                        .map(|(_, u)| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
@@ -3335,7 +3329,7 @@ impl State {
                     }
                     continue;
                 }
-                let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
+                let used = entries.iter().find(|(_, u)| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         // Mirror `root_view`: when the constant buffer lives in
@@ -3372,7 +3366,7 @@ impl State {
                         } else {
                             host.make_at(index, &view);
                         }
-                        let kind = used.map(|u| u.kind).or_else(|| {
+                        let kind = used.map(|(_, u)| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
