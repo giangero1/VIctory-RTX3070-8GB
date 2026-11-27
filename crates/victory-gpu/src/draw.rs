@@ -986,12 +986,14 @@ impl Slots {
 }
 
 /// A table made afresh: what it was made from (the `n` records at `at` in
-/// [`State::fresh_records`]) and its first dynamic slot.
+/// [`State::fresh_records`]), its first dynamic slot, and (if backed by scratch
+/// CBVs) the list's CBV snapshot epoch.
 struct Fresh {
     table: u64,
     n: u32,
     at: usize,
     first: u32,
+    epoch: Option<u64>,
 }
 
 /// A hash that is mixed already, used as it is.
@@ -1262,6 +1264,8 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        // AscilCH #742 / PR #1316: only scratch-backed tables expire at a cut.
+        self.fresh_tables.retain(|_, f| f.epoch.is_none());
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3870,6 +3874,7 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
         }
         let mut made = std::mem::take(&mut self.made);
         made.clear();
+        let cbv_epoch = fresh.iter().next().map(|_| list.cbv_epoch());
         for slot in fresh.iter() {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
@@ -3933,6 +3938,7 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
             let same = self.fresh_tables.get(&key).filter(|f| {
                 f.table == table
                     && f.n == n
+                    && f.epoch.is_none_or(|e| Some(e) == cbv_epoch)
                     && self.fresh_records[f.at..f.at + n as usize]
                         .iter()
                         .enumerate()
@@ -3989,7 +3995,7 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
             };
             let at = self.fresh_records.len();
             self.fresh_records.extend((0..n).map(|k| record(table, k)));
-            self.fresh_tables.insert(key, Fresh { table, n, at, first });
+            let mut scratch_epoch = None;
             if !spans.is_empty() {
                 staged.push((table, n));
             }
@@ -4116,11 +4122,11 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
                                 shadow.refresh(list, address, u64::from(aligned_size));
                                 host.constant_at(index, shadow.gpu(address), size);
                             } else {
-                                let Some((gpu, to)) = list.scratch(u64::from(size)) else {
+                                scratch_epoch = cbv_epoch;
+                                let Some(gpu) = list.constant_scratch(address, size) else {
                                     host.make_null(index);
                                     continue;
                                 };
-                                list.defer_fill(to, address as *const u8, size as usize);
                                 host.constant_at(index, gpu, size);
                             }
                         }
@@ -4164,6 +4170,7 @@ fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
                     }
                 }
             }
+            self.fresh_tables.insert(key, Fresh { table, n, at, first, epoch: scratch_epoch });
             made.push((slot, first * 32));
         }
         self.made = made;

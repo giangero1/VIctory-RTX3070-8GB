@@ -600,7 +600,13 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
-        for (slot, pad) in pads.into_iter().enumerate() {
+        let auto = bench_auto_a_bits();
+        for (slot, mut pad) in pads.into_iter().enumerate() {
+            if slot == 0
+                && let Some(p) = &mut pad
+            {
+                p.buttons |= auto;
+            }
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, pointer)));

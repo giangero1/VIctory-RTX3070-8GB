@@ -326,11 +326,87 @@ impl Made {
 }
 
 const KEPT_PIECES: usize = 64;
+const FLAG_TEXTURE: u8 = 1 << 0;
+const FLAG_BUFFER: u8 = 1 << 1;
+const FLAG_PLACED: u8 = 1 << 2;
+const FLAG_KEPT: u8 = 1 << 3;
+
+/// Which dynamic slots are taken, a bit each, searched a word at a time.
+struct Taken {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Taken {
+    fn new(len: usize) -> Self {
+        Self { words: vec![0; len.div_ceil(64)], len }
+    }
+
+    fn get(&self, at: usize) -> Option<bool> {
+        (at < self.len).then(|| (self.words[at / 64] >> (at % 64)) & 1 != 0)
+    }
+
+    /// The first of `n` free slots in a row within `[from, to)`.
+    #[allow(dead_code)]
+    fn find(&self, from: usize, to: usize, n: usize) -> Option<usize> {
+        let to = to.min(self.len);
+        let mut run = 0usize;
+        let mut at = from;
+        while at < to {
+            let bit = at % 64;
+            let span = (64 - bit).min(to - at);
+            let mask = if span == 64 { u64::MAX } else { (1u64 << span) - 1 };
+            let word = (self.words[at / 64] >> bit) & mask;
+            if word == 0 {
+                run += span;
+                if run >= n {
+                    return Some(at + span - run);
+                }
+                at += span;
+            } else if word == mask {
+                run = 0;
+                at += span;
+            } else {
+                let free = word.trailing_zeros() as usize;
+                run += free;
+                if run >= n {
+                    return Some(at + free - run);
+                }
+                let held = (!(word >> free)).trailing_zeros() as usize;
+                run = 0;
+                at += free + held;
+            }
+        }
+        None
+    }
+
+    /// Marks `[from, to)` taken or free; returns how many slots changed state.
+    fn set(&mut self, from: usize, to: usize, taken: bool) -> usize {
+        let to = to.min(self.len);
+        let mut changed = 0usize;
+        let mut at = from;
+        while at < to {
+            let bit = at % 64;
+            let span = (64 - bit).min(to - at);
+            let mask = (if span == 64 { u64::MAX } else { (1u64 << span) - 1 }) << bit;
+            let word = &mut self.words[at / 64];
+            if taken {
+                changed += (!*word & mask).count_ones() as usize;
+                *word |= mask;
+            } else {
+                changed += (*word & mask).count_ones() as usize;
+                *word &= !mask;
+            }
+            at += span;
+        }
+        changed
+    }
+}
 
 /// Free dynamic slots, kept as runs so that a table gets the smallest run
 /// that holds it, and a given back run joins its neighbours (`AvatarManz#96`).
 struct Pool {
-    taken: Vec<bool>,
+    taken: Taken,
     at: std::collections::BTreeMap<usize, usize>,
     by_len: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>,
     end: usize,
@@ -343,7 +419,7 @@ impl Pool {
             by_len.insert(n, std::collections::BTreeSet::from([0]));
         }
         Self {
-            taken: vec![false; n],
+            taken: Taken::new(n),
             at: if n == 0 { Default::default() } else { [(0, n)].into() },
             by_len,
             end: n,
@@ -376,7 +452,7 @@ impl Pool {
         if len > n {
             self.add(start + n, len - n);
         }
-        self.taken[start..start + n].fill(true);
+        self.taken.set(start, start + n, true);
         Some(start)
     }
 
@@ -396,13 +472,13 @@ impl Pool {
         if len > n {
             self.add(start + n, len - n);
         }
-        self.taken[start..start + n].fill(true);
+        self.taken.set(start, start + n, true);
     }
 
     fn give(&mut self, start: usize, n: usize) -> u32 {
         let end = (start + n).min(self.end);
         let (mut lo, mut hi) = (start, end.max(start));
-        while lo > 0 && !self.taken[lo - 1] {
+        while lo > 0 && self.taken.get(lo - 1) == Some(false) {
             let Some((&at, &len)) = self.at.range(..lo).next_back() else { break };
             if at + len != lo {
                 break;
@@ -410,7 +486,7 @@ impl Pool {
             self.remove(at, len);
             lo = at;
         }
-        while hi < self.end && !self.taken[hi] {
+        while hi < self.end && self.taken.get(hi) == Some(false) {
             let Some((&at, &len)) = self.at.range(hi..).next() else { break };
             if at != hi {
                 break;
@@ -418,8 +494,7 @@ impl Pool {
             self.remove(at, len);
             hi += len;
         }
-        let given = self.taken[start..end].iter().filter(|taken| **taken).count() as u32;
-        self.taken[start..end].fill(false);
+        let given = self.taken.set(start, end, false) as u32;
         if hi > lo {
             self.add(lo, hi - lo);
         }
@@ -542,7 +617,7 @@ impl Pools {
         let shard = (at / self.size).min(self.shards.len() - 1);
         let local = at - shard * self.size;
         let pool = self.shards[shard].lock().unwrap_or_else(|e| e.into_inner());
-        pool.taken.get(local).copied().unwrap_or(true)
+        pool.taken.get(local).unwrap_or(true)
     }
 }
 
@@ -630,6 +705,11 @@ pub(crate) struct HostHeap {
     /// ([`HostHeap::stale_kept`]).
     stale_at: Vec<std::sync::atomic::AtomicU32>,
     stale_line: Mutex<std::collections::VecDeque<(u32, u32, u64)>>,
+    /// Epoch per `KEPT_PIECES` shard bumped on direct `mirror()` writes so
+    /// pre-copied `mirror_copied_slice` words never clobber a newer write.
+    made_direct_epoch: [std::sync::atomic::AtomicU64; KEPT_PIECES],
+    /// Per-slot presence bits (`FLAG_*`) so unrelated writes skip untouched locks.
+    slot_flags: Vec<std::sync::atomic::AtomicU8>,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -1762,6 +1842,10 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             stale_line: Mutex::default(),
+            made_direct_epoch: [const { std::sync::atomic::AtomicU64::new(0) }; KEPT_PIECES],
+            slot_flags: (0..total_slots)
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2567,6 +2651,43 @@ impl HostHeap {
         remade
     }
 
+    #[inline]
+    fn has_slot_flag(&self, index: u32, flag: u8) -> bool {
+        self.slot_flags
+            .get(index as usize)
+            .is_some_and(|flags| flags.load(std::sync::atomic::Ordering::Acquire) & flag != 0)
+    }
+
+    #[inline]
+    fn set_slot_flag(&self, index: u32, flag: u8) {
+        if let Some(flags) = self.slot_flags.get(index as usize) {
+            flags.fetch_or(flag, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn clear_slot_flag(&self, index: u32, flag: u8) {
+        if let Some(flags) = self.slot_flags.get(index as usize) {
+            flags.fetch_and(!flag, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn record_words(record: &[u8]) -> Option<[u32; 3]> {
+        let bytes: &[u8; 12] = record.get(..12)?.try_into().ok()?;
+        Some([
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        ])
+    }
+
+    pub(crate) fn made_shard_epochs(&self) -> [u64; KEPT_PIECES] {
+        std::array::from_fn(|i| {
+            self.made_direct_epoch[i].load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
     /// The memory of the texture title slot `index` views is not mapped
     /// (any more): a host slot made from it becomes null again, so that
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
@@ -2579,6 +2700,8 @@ impl HostHeap {
         if !self.stale_kept(index) {
             self.unmake(index);
         }
+        self.made_direct_epoch[(index as usize) % KEPT_PIECES]
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -2785,7 +2908,6 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if texture && !read_now {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2793,9 +2915,13 @@ impl HostHeap {
             } else {
                 0
             };
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             textures.written(index, frame, due, seen);
-        } else {
+            self.set_slot_flag(index, FLAG_TEXTURE);
+        } else if self.has_slot_flag(index, FLAG_TEXTURE) {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             textures.remove(index);
+            self.clear_slot_flag(index, FLAG_TEXTURE);
         }
     }
 
@@ -2862,7 +2988,7 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = {
+        let stale = if placed_view.is_some() || self.has_slot_flag(index, FLAG_PLACED) {
             use std::sync::atomic::Ordering::Relaxed;
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first)| {
@@ -2875,13 +3001,17 @@ impl HostHeap {
                     placed.rule = stale_rule();
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first);
+                    self.set_slot_flag(index, FLAG_PLACED);
                     stale.into_iter().map(|slot| (slot, self.made.get(slot).unwrap_or(0))).collect()
                 }
                 None => {
                     placed.forget(index);
+                    self.clear_slot_flag(index, FLAG_PLACED);
                     Vec::new()
                 }
             }
+        } else {
+            Vec::new()
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2912,9 +3042,14 @@ impl HostHeap {
         }
         let was = if stride.is_some() {
             self.buffers.put(index);
+            self.set_slot_flag(index, FLAG_BUFFER);
             true
+        } else if self.has_slot_flag(index, FLAG_BUFFER) {
+            let was = self.buffers.remove(index);
+            self.clear_slot_flag(index, FLAG_BUFFER);
+            was
         } else {
-            self.buffers.remove(index)
+            false
         };
         if was {
             self.changed.put(index);
@@ -3020,6 +3155,9 @@ impl HostHeap {
             at.store(0, std::sync::atomic::Ordering::Relaxed);
             STALE_KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        if resource.is_none() && !self.has_slot_flag(index, FLAG_KEPT) {
+            return;
+        }
         let (old, lean) = {
             let mut kept = self.kept[(index as usize) % KEPT_PIECES]
                 .lock()
@@ -3029,6 +3167,11 @@ impl HostHeap {
                     let lean = slot
                         .as_ref()
                         .is_some_and(|old| crate::host::slot_rewritten(old, resource.as_ref()));
+                    if resource.is_some() {
+                        self.set_slot_flag(index, FLAG_KEPT);
+                    } else {
+                        self.clear_slot_flag(index, FLAG_KEPT);
+                    }
                     (std::mem::replace(slot, resource), lean)
                 }
                 None => (None, false),
@@ -3211,29 +3354,21 @@ impl HostHeap {
     /// `record`: the record's bytes as the caller read them (through the
     /// kernel, which fails on a page the title unmapped meanwhile where a
     /// read in place would fault: the title unmaps heap pages too).
-    pub(crate) fn mirror_copied(&self, index: u32, handle: u64, record: &[u8]) -> bool {
+    pub(crate) fn mirror_copied(
+        &self,
+        index: u32,
+        handle: u64,
+        record: &[u8],
+        expected_epoch: Option<u64>,
+    ) -> bool {
         if index >= self.count {
             return false;
         }
-        // A slot draws read through a table lately is left to its draws,
-        // as the passes over slots picked by index leave it
-        // (`texture_slots_remapped`, `slots_written_under`): the title
-        // writes its per-draw tables into the same heap every frame, and
-        // each draw makes what its table shows in a slot of its own. Those
-        // were most of the 26,000 to 43,000 records a frame this pass
-        // mirrored in run 200 and in the play session after it, each then
-        // made and brought up to date once more by the pass over buffer
-        // views (some 50 ms a frame). `VICTORY_HEAP_SYNC_TABLES=1`: they
-        // are mirrored too, as in run 200.
         if !sync_tables() && self.tabled_lately(index, crate::frame::current()) {
             COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
         let n = record.len();
-        // Never 0, which is "never looked at". (A multiply-and-fold over
-        // the record's words: BLAKE3 here was most of the 35 to 42 ms a
-        // frame this pass took over some 250,000 to 300,000 records, run
-        // 200.)
         let print = record_print(record) | 1;
         let copied = self
             .copied
@@ -3242,58 +3377,48 @@ impl HostHeap {
             return false;
         };
         let last = slot.load(std::sync::atomic::Ordering::Acquire);
-        // A slot never looked at that holds nothing: as it was.
         if last == print || (last == 0 && record[..n].iter().all(|&b| b == 0)) {
             return false;
         }
         slot.store(print, std::sync::atomic::Ordering::Release);
-        self.mirror(index, handle, false);
+        let _ = self.mirror_with_words(index, handle, false, Self::record_words(record), expected_epoch);
         true
     }
 
-    /// [`HostHeap::mirror_copied`] for every record of one changed page of
-    /// the title's heap (`super::sync_heaps`): title slots `slots`, the
-    /// record of slot `i` at title address `start + i * step`, and `page`
-    /// the bytes read from title address `from` on. Returns the records
-    /// looked at and those mirrored.
-    pub(crate) fn mirror_copied_page(
+    /// [`HostHeap::mirror_copied`] for every record of one changed slice of
+    /// the title's heap (`super::sync_heaps`), reusing `due` across slices.
+    pub(crate) fn mirror_copied_slice(
         &self,
         slots: std::ops::Range<u64>,
         (start, step): (u64, u64),
         from: usize,
-        page: &[u8],
+        bytes: &[u8],
+        epochs: Option<&[u64; KEPT_PIECES]>,
+        due: &mut Vec<(u32, u64, Option<[u32; 3]>)>,
     ) -> (u64, u64) {
+        due.clear();
         let (frame, tables) = (crate::frame::current(), sync_tables());
         let mut looked = 0u64;
-        let mut due: Vec<(u32, u64)> = Vec::new();
         let copied = self
             .copied
             .get_or_init(|| (0..self.count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect());
         for index in slots {
             let handle = start + index * step;
-            // A record that straddles the range's ends is left to the
-            // range that holds its first byte.
             let Some(at) = (handle as usize).checked_sub(from) else {
                 continue;
             };
-            let Some(record) = page.get(at..at + step as usize) else {
+            let Some(record) = bytes.get(at..at + step as usize) else {
                 continue;
             };
             looked += 1;
-            // None past the host heap's slots, as `mirror_copied`.
             let Some(slot) = copied.get(index as usize) else {
                 continue;
             };
             let last = slot.load(std::sync::atomic::Ordering::Acquire);
-            // Never 0, which is "never looked at".
             let print = record_print(record) | 1;
-            // The record last seen, or a slot never looked at that
-            // holds nothing: as it was.
             if last == print || (last == 0 && record.iter().all(|&b| b == 0)) {
                 continue;
             }
-            // A table's slot lately: left to its draws, and looked at
-            // again next time.
             if !tables && self.tabled_lately(index as u32, frame) {
                 COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
@@ -3317,10 +3442,11 @@ impl HostHeap {
                 }
             }
             slot.store(print, std::sync::atomic::Ordering::Release);
-            due.push((index as u32, handle));
+            due.push((index as u32, handle, Self::record_words(record)));
         }
-        for &(index, handle) in &due {
-            self.mirror(index, handle, false);
+        for &(index, handle, words) in due.iter() {
+            let expected = epochs.map(|e| e[(index as usize) % KEPT_PIECES]);
+            let _ = self.mirror_with_words(index, handle, false, words, expected);
         }
         (looked, due.len() as u64)
     }
@@ -3353,6 +3479,17 @@ impl HostHeap {
     /// Also returns the record generation so a cached range can be
     /// compared with the host slot before it is refreshed.
     pub(crate) fn mirror_with_key(&self, index: u32, handle: u64, for_draw: bool) -> Option<(View, u64)> {
+        self.mirror_with_words(index, handle, for_draw, None, None)
+    }
+
+    fn mirror_with_words(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+        words: Option<[u32; 3]>,
+        expected_epoch: Option<u64>,
+    ) -> Option<(View, u64)> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -3367,18 +3504,36 @@ impl HostHeap {
             }
             return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let shard = (index as usize) % KEPT_PIECES;
+        let epoch_ok = expected_epoch.is_none_or(|e| {
+            self.made_direct_epoch[shard].load(std::sync::atomic::Ordering::Acquire) == e
+        });
+        let [mut tag, mut i, mut generation] = words.unwrap_or_else(|| {
+            // SAFETY: the handle is a descriptor slot in title memory.
+            unsafe { (handle as *const [u32; 3]).read_unaligned() }
+        });
         // Generations start at 1, so a made slot's key is never 0.
-        let key = u64::from(generation) << 32 | u64::from(i);
+        let mut key = u64::from(generation) << 32 | u64::from(i);
         if tag == VIEW_TAG
             && key != 0
+            && epoch_ok
             && self.made.get(index) == Some(key)
             && let Some(view) = view_at(i, generation)
         {
             return Some((view, key));
         }
         let held = self.made.lock(index);
+        if words.is_some()
+            && let Some(e) = expected_epoch
+            && self.made_direct_epoch[shard].load(std::sync::atomic::Ordering::Acquire) != e
+        {
+            // SAFETY: the handle is a descriptor slot in title memory.
+            [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            key = u64::from(generation) << 32 | u64::from(i);
+        }
+        if words.is_none() {
+            self.made_direct_epoch[shard].fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
@@ -5793,6 +5948,36 @@ mod tests {
         let wide = pools.take(24).unwrap();
         assert_eq!(wide, a);
         assert_eq!(pools.free(), 40);
+    }
+
+    #[test]
+    fn taken_bits_match_byte_ring_across_word_edges() {
+        let len = 1000;
+        let mut taken = Taken::new(len);
+        let mut raw = vec![false; len];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..400 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let from = (state as usize) % (len - 1);
+            let n = ((state >> 16) as usize % 80).min(len - from).max(1);
+            let fill = (state >> 32) & 1 != 0;
+            let got = taken.set(from, from + n, fill);
+            let want = raw[from..from + n].iter().filter(|&&v| v != fill).count();
+            raw[from..from + n].fill(fill);
+            assert_eq!(got, want);
+
+            let cursor = ((state >> 40) as usize) % len;
+            let need = ((state >> 48) as usize % 90).max(1);
+            let want_find = (cursor..len)
+                .collect::<Vec<_>>()
+                .windows(need)
+                .find(|w| w.iter().all(|&i| !raw[i]))
+                .map(|w| w[0]);
+            assert_eq!(taken.find(cursor, len, need), want_find);
+        }
+        assert_eq!(taken.get(len), None);
     }
 }
 
