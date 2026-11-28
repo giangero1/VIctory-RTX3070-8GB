@@ -463,6 +463,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
         }
     }
     float3 was = unpack(light[p]);
+    // Drop magenta/violet probe garbage before luma clamping (ported from
+    // trustno1-coder/VIctory-NVIDIA 826ba150, GPL-3.0-or-later): sky light keeps
+    // green > 0.4 * blue and sunsets keep blue low, so neither is touched.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory. Use luma comparison so stale
     // single-channel color spikes (e.g. blue probe bleed) are clamped cleanly.
