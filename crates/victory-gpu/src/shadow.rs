@@ -2533,6 +2533,21 @@ static COPY_CHANGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ranges a flight's shaders are writing (they never come here: a refresh
 /// leaves them alone, and `Shadow::copy_stale` is given whole pages).
 const COPY_CHANGED_CHUNK: usize = 256;
+const COMPARE_PIECE: usize = 1 << 20;
+
+/// Opt-in `VICTORY_COMPARE_PIECES=1` (off by default; memory stack by skornuta
+/// a4ee0225): caps thread-local `NOW` compare buffers at 1 MiB.
+fn compare_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPARE_PIECES").is_some_and(|v| v == "1"))
+}
+
+fn join_chunks(runs: &mut Vec<(usize, usize)>, run: (usize, usize)) {
+    match runs.last_mut() {
+        Some(last) if last.0 + last.1 == run.0 => last.1 += run.1,
+        _ => runs.push(run),
+    }
+}
 
 /// The stretches of `now` that differ from `was` (of one length), in
 /// whole chunks of `chunk` bytes (the last one shorter), as (offset,
@@ -2782,9 +2797,9 @@ unsafe fn take_changed(at: usize, to: usize, held: *mut u8, out: &mut Taken) {
 #[cfg(test)]
 mod merge_tests {
     use super::{
-        CHUNK, PAGE, PIECE, SNAPS, Taken, WIDE_COMPARE_JOB, back_piece, changed_chunks,
-        changed_chunks_into, changed_runs, compare_jobs, give_back, pooled, take_changed,
-        take_snapshots,
+        CHUNK, COPY_CHANGED_CHUNK, PAGE, PIECE, SNAPS, Taken, WIDE_COMPARE_JOB, back_piece,
+        changed_chunks, changed_chunks_into, changed_runs, compare_jobs, give_back, join_chunks,
+        pooled, take_changed, take_snapshots,
     };
 
     #[test]
@@ -2812,6 +2827,27 @@ mod merge_tests {
             }
         }
         assert_eq!(changed_chunks(&[1, 2, 3], &[1, 2, 4], 256), [(0, 3)], "a last chunk shorter than the others");
+    }
+
+    #[test]
+    fn changed_chunks_in_pieces_match_whole() {
+        let n = 16384;
+        let was = vec![7u8; n];
+        let piece = 4096;
+        for changes in [&[(4000usize, 200usize)][..], &[(4095, 1), (4096, 1)], &[(3840, 256), (4096, 256)], &[]] {
+            let mut now = was.clone();
+            for &(a, m) in changes {
+                now[a..a + m].fill(9);
+            }
+            let whole = changed_chunks(&now, &was, COPY_CHANGED_CHUNK);
+            let mut pieced = Vec::new();
+            for at in (0..n).step_by(piece) {
+                for (r, m) in changed_chunks(&now[at..at + piece], &was[at..at + piece], COPY_CHANGED_CHUNK) {
+                    join_chunks(&mut pieced, (at + r, m));
+                }
+            }
+            assert_eq!(pieced, whole, "changes {changes:?}");
+        }
     }
 
     #[test]
@@ -4629,26 +4665,41 @@ impl Shadow {
         let (start, n) = (self.start as usize, to - from);
         NOW.with(|now| {
             let mut now = now.borrow_mut();
-            if now.len() < n {
-                now.resize(n, 0);
+            let pieces = compare_pieces();
+            let piece = if pieces { COMPARE_PIECE } else { n };
+            let mut stretches: Vec<(usize, usize)> = Vec::new();
+            let mut at = 0usize;
+            while at < n {
+                let len = piece.min(n - at);
+                if now.len() < len {
+                    now.resize(len, 0);
+                }
+                if !crate::host::read_into((from + at) as *const u8, &mut now[..len]) {
+                    return false;
+                }
+                // SAFETY: inside the copy's mapping (`from` and `to` are within
+                // the buffer); nothing else writes the CPU side of these bytes
+                // while a refresh has them (a refresh is one thread's).
+                let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start + at).cast_const(), len) };
+                for (r, m) in changed_chunks(&now[..len], held, COPY_CHANGED_CHUNK) {
+                    // SAFETY: as above; the stretch lies inside both.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            now.as_ptr().add(r),
+                            self.data.add(from - start + at + r),
+                            m,
+                        )
+                    };
+                    self.changed(from - start + at + r, from - start + at + r + m);
+                    self.card_changed(from - start + at + r, from - start + at + r + m);
+                    join_chunks(&mut stretches, (at + r, m));
+                }
+                at += len;
             }
-            if !crate::host::read_into(from as *const u8, &mut now[..n]) {
-                return false;
+            if pieces && now.capacity() > COMPARE_PIECE {
+                *now = Vec::new();
             }
-            // SAFETY: inside the copy's mapping (`from` and `to` are within
-            // the buffer); nothing else writes the CPU side of these bytes
-            // while a refresh has them (a refresh is one thread's).
-            let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start).cast_const(), n) };
-            let stretches = changed_chunks(&now[..n], held, COPY_CHANGED_CHUNK);
-            let mut sent = 0;
-            for &(at, len) in &stretches {
-                // SAFETY: as above; the stretch lies inside both.
-                unsafe { std::ptr::copy_nonoverlapping(now.as_ptr().add(at), self.data.add(from - start + at), len) };
-                // After the bytes are in: a snapshot taken meanwhile is not current.
-                self.changed(from - start + at, from - start + at + len);
-                self.card_changed(from - start + at, from - start + at + len);
-                sent += len;
-            }
+            let sent: usize = stretches.iter().map(|&(_, len)| len).sum();
             COPY_CHANGED[0].fetch_add(n as u64, Ordering::Relaxed);
             COPY_CHANGED[1].fetch_add(sent as u64, Ordering::Relaxed);
             COPY_CHANGED[2].fetch_add(stretches.len() as u64, Ordering::Relaxed);
