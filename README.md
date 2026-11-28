@@ -32,15 +32,13 @@ Tested locally with **Zero Cache Breaks** on:
 
 ## Screenshots
 
-> *(Maintainer note: When editing on GitHub, drag and drop your `.png`/`.jpg` captures directly into the sections below so GitHub hosts them via `user-attachments`, keeping binary images out of git history per `cargo xtask policy`.)*
-
 | Prison Cell (`11.3 FPS`) | Prison Hallway (`14.2 FPS`) |
 | :---: | :---: |
-| <!-- Drag and drop prison cell screenshot (11.3 FPS) here on GitHub --> | <!-- Drag and drop prison hallway screenshot (14.2 FPS) here on GitHub --> |
+| ![Prison Cell 11.3 FPS](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-11fps.jpg) | ![Prison Hallway 14.2 FPS](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hallway-14fps.jpg) |
 
 | Diner Intro (`NINE MONTHS AGO`) | Diner Interior | Sunlit Prison Cell (`10.8 FPS`) |
 | :---: | :---: | :---: |
-| <!-- Drag and drop diner intro screenshot here on GitHub --> | <!-- Drag and drop diner interior screenshot here on GitHub --> | <!-- Drag and drop sunlit prison cell screenshot here on GitHub --> |
+| ![Diner Intro NINE MONTHS AGO](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/diner-intro.png) | ![Diner Interior](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/diner-interior.png) | ![Sunlit Prison Cell 10.8 FPS](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-sunlit-10fps.png) |
 
 ---
 
@@ -70,7 +68,7 @@ Built cleanly over the Milestone 12 RTX 3070 8 GB baseline (`2924edf9`) with fiv
 
 1. **Clone & install git asset-policy hooks:**
    ```powershell
-   git clone <your-repo-url> VIctory-RTX3070-8GB
+   git clone https://github.com/giangero1/VIctory-RTX3070-8GB.git
    cd VIctory-RTX3070-8GB
    cargo xtask install-hooks
    ```
