@@ -1,6 +1,6 @@
 # VIctory-RTX3070-8GB
 
-An experimental, community-tuned fork of [VIctory](https://github.com/Marvisak/VIctory) (built on `GPL-3.0-or-later` community NVIDIA 8 GB work) specifically stabilized and tuned for **8 GB NVIDIA RTX GPUs (RTX 3070 8 GB, Wave32)** — keeping VRAM cleanly under 8 GB with warm shaders, zero late texture pop-in, and full daylight/interior visibility.
+An experimental, community-tuned fork of [VIctory](https://github.com/Marvisak/VIctory) (built on `GPL-3.0-or-later` community NVIDIA 8 GB work) tuned to stay inside an **8 GB NVIDIA RTX GPU (RTX 3070 8 GB, Wave32)** VRAM budget with warm-cache stability and readable indoor/outdoor lighting. **This is an early work in progress — broken shaders, texture issues, skipped ray tracing, and low framerates still apply.**
 
 > [!IMPORTANT]
 > **Legal & Asset Notice (No Game Files Included)**
@@ -26,7 +26,7 @@ Tested locally with **Zero Cache Breaks** on:
 | **Prison Hallway (Traversal)** | Up to **`14.2 FPS`** (`70.6 ms/frame` @ `3,432 draws/frame`) |
 | **Shader & Pipeline Cache** | Warm steady state: `hits=3352 misses=0` (no mid-frame compile hitches) |
 | **VRAM Footprint (8 GB Card)** | **`5,853 MiB` settled avg** / **`7,073 MiB` peak** (clean headroom inside 8 GB) |
-| **Visuals & Streaming** | Zero late texture pop-in, preserved indirect ambient lighting, full exterior sunlit sky & interiors |
+| **Visuals & Streaming (WIP)** | Improved 8 GB memory stability, but **broken/untranslated shaders, late texture pop-in/low-mip surfaces, and skipped RT lighting remain** |
 
 ---
 
@@ -42,15 +42,24 @@ Tested locally with **Zero Cache Breaks** on:
 
 ---
 
-## What Makes This Fork Stable on 8 GB Cards
+## Known Issues & Work in Progress
+
+- **Broken & Untranslated Shaders:** Several console shaders still fail to translate cleanly or show rendering bugs (for example Wave32/Wave64 lowering edge cases, 64-bit image atomics, and merged geometry stages). Missing geometry, broken shaders, and visual glitches still happen.
+- **Texture Pop-In, Low Mips & Texture Glitches:** Even with `VICTORY_LEVELS_ON_DEMAND=0`, late texture/mip pop-in, fuzzy/low-resolution surfaces, and occasional texture glitches still occur during streaming. `VICTORY_TEXTURE_DROP_MIPS=1` also intentionally drops top mip levels so scenes fit inside an 8 GB VRAM budget.
+- **Skipped Ray Tracing & Approximated Lighting:** Heavy/broken RT pipelines are skipped via `scripts/rt_off_hashes.txt` (`VICTORY_SKIP_PIPELINES`). Real ray-traced bounce lighting and RT shadows are **not active**; shaded rooms use a tuned ambient fill (`VICTORY_AMBIENT`, `VICTORY_AMBIENT_AIR`, `VICTORY_AMBIENT_SKY`) as a workaround.
+- **Experimental Framerate & Coverage:** Measured at **`~10.8–14.2 FPS`** in the opening prologue rooms (`Series S 1080p` profile). Beyond the menu, diner intro, and prison prologue, later areas remain largely untested and may crash or exhaust 8 GB VRAM.
+
+---
+
+## What Makes This Fork Run Better on 8 GB Cards
 
 Built cleanly over the Milestone 12 RTX 3070 8 GB baseline (`2924edf9`) with five conservative stability & hygiene improvements that **keep existing warm shader/pipeline caches 100% compatible**:
 
-1. **Tight 8 GB VRAM Windowing:** Bounds dynamic card windows (`VICTORY_CARD_WINDOWS_MB=256`), reserves room for render targets (`VICTORY_CARD_ROOM_FOR_TARGETS_MB=512`), drops top excessive texture mips (`VICTORY_TEXTURE_DROP_MIPS=1`), and skips redundant idle texture teardown (`let_go_idle`) without triggering VRAM thrash.
+1. **Tight 8 GB VRAM Windowing:** Bounds dynamic card windows (`VICTORY_CARD_WINDOWS_MB=256`), reserves room for render targets (`VICTORY_CARD_ROOM_FOR_TARGETS_MB=512`), drops top texture mips (`VICTORY_TEXTURE_DROP_MIPS=1`) to trade peak sharpness for 8 GB fit, and skips redundant idle texture teardown (`let_go_idle`).
 2. **Wave32 RTX 3070 Shader Alignment:** Locks shader compilation & runtime execution to `VICTORY_HOST_WAVE=32` (`VICTORY_HOST_MAX_WAVE=32`), preventing Wave64 register pressure spikes and avoiding broken re-translates.
 3. **Long-Session Descriptor Hygiene:** Zeroes placed-view padding words and caps ownerless view accumulation at `1,048,576` (`VICTORY_OWNERLESS_VIEWS`) to curb memory/handle growth over longer runs.
 4. **Smoother Frame Pacing Under Streaming:** Sets DirectStorage decompression workers below normal priority (`VICTORY_DSTORAGE_PRIORITY=-1`) so background streaming steals fewer cycles from the frame submission thread.
-5. **Clean Visual Defaults:** Uses gentle sky/air ambient fill (`VICTORY_AMBIENT=0.8`) with a violet/magenta probe spike filter in `ambient.rs` and skips known problematic RT pipelines (`scripts/rt_off_hashes.txt`) without darkening interiors or breaking lighting.
+5. **Readable Fallback Lighting:** Uses gentle sky/air ambient fill (`VICTORY_AMBIENT=0.8`) with a violet/magenta probe spike filter in `ambient.rs` and skips known problematic RT pipelines (`scripts/rt_off_hashes.txt`) so shaded rooms remain visible despite missing RT GI.
 
 ---
 
@@ -153,8 +162,8 @@ Direct3D 12 Pipeline State Objects (PSOs) depend on your live NVIDIA driver and 
 | `VICTORY_HOST_WAVE` / `VICTORY_HOST_MAX_WAVE` | `32` | Target NVIDIA Wave32 without shader cache mismatch |
 | `VICTORY_CARD_WINDOWS_MB` | `256` | Prevents 8 GB VRAM over-commit in card mirror windows |
 | `VICTORY_CARD_ROOM_FOR_TARGETS_MB` | `512` | Reserves headroom for frame render targets |
-| `VICTORY_TEXTURE_DROP_MIPS` | `1` | Keeps streamed diffuse/hair textures reliable within 8 GB |
-| `VICTORY_LEVELS_ON_DEMAND` | `0` | Avoids late on-demand mip streaming stalls |
+| `VICTORY_TEXTURE_DROP_MIPS` | `1` | Drops top texture mip levels to stay inside 8 GB VRAM (reduces peak sharpness) |
+| `VICTORY_LEVELS_ON_DEMAND` | `0` | Disables strict on-demand mip streaming (late texture pop-in can still happen under bandwidth/VRAM load) |
 | `VICTORY_OWNERLESS_VIEWS` | `1048576` | Caps ownerless descriptor growth over long sessions |
 | `VICTORY_DSTORAGE_PRIORITY` | `-1` | Keeps DirectStorage workers below normal priority |
 | `VICTORY_AMBIENT` / `VICTORY_AMBIENT_AIR` / `VICTORY_AMBIENT_SKY` | `0.8` / `1` / `0.36,0.05,0.4` | Balanced ambient fill when RT GI pipelines are skipped |
