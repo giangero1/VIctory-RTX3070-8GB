@@ -15,9 +15,9 @@ An experimental, community-tuned compatibility layer for **8 GB NVIDIA RTX GPUs 
 
 ## Screenshots (`v2` on RTX 3070 8 GB, FrameGen OFF)
 
-| Prison Cell (`22.8 FPS` / `43.9 ms`) | Sunlit Cell Gate (`26.5 FPS` / `37.2 ms`) |
-| :---: | :---: |
-| ![Prison Cell 22.8 FPS](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v2-22fps.jpg) | ![Prison Gate 26.5 FPS](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-gate-v2-26fps.jpg) |
+| Prison Cell (`22.8 FPS` / `43.9 ms`) | Sunlit Cell Gate (`26.5 FPS` / `37.2 ms`) | Open Water Boat (`21.6 FPS` / `46.3 ms`) |
+| :---: | :---: | :---: |
+| ![Prison Cell 22.8 FPS](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v2-22fps.jpg) | ![Prison Gate 26.5 FPS](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-gate-v2-26fps.jpg) | ![Open Water Boat 21.6 FPS](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v2-21fps.jpg) |
 
 ---
 
