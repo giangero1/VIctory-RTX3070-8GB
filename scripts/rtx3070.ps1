@@ -95,6 +95,13 @@ foreach ($path in $homeDir, $cache, $data, $roamingData) {
 # Prevent simultaneous processes from writing to the same cache and saves.
 $lock = [IO.File]::Open((Join-Path $runtime '.session.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
+    # Apply a locally staged executable only after the previous run exits.
+    $pending = Join-Path $binaryDir 'victory.pending.exe'
+    if (Test-Path -LiteralPath $pending -PathType Leaf) {
+        Copy-Item -LiteralPath $pending -Destination (Join-Path $binaryDir 'victory.exe')
+        Remove-Item -LiteralPath $pending
+    }
+
     # Native stderr is also part of the upstream launchers' log stream on PS 5.1.
     $ErrorActionPreference = 'Continue'
     $global:LASTEXITCODE = 0

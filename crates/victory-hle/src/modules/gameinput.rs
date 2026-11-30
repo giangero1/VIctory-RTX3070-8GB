@@ -1371,11 +1371,17 @@ mod host {
         mouse: (f32, f32, Option<Instant>),
         /// Sony pads on raw HID, in the slots XInput leaves free.
         hid: hid::devices::Pads,
-        /// Which slots a HID pad answered last, so rumble reaches it.
-        hid_slot: [bool; PADS],
+        /// The HID device index last read from each slot, for rumble.
+        hid_indices: [Option<usize>; PADS],
     }
 
     impl Host {
+        /// The hub polls slots in ascending order. Each earlier slot that
+        /// XInput left empty counts toward this slot's index in the HID list.
+        fn hid_index(&self, slot: usize) -> usize {
+            self.empty_until[..slot].iter().flatten().count()
+        }
+
         /// A Sony pad in `slot`, when XInput has none there and
         /// `VICTORY_HID_PADS` allows them.
         fn hid_pad(&mut self, slot: usize) -> Option<PadState> {
@@ -1383,8 +1389,9 @@ mod host {
             if !*ON.get_or_init(|| std::env::var_os("VICTORY_HID_PADS").is_none_or(|v| v != "0")) {
                 return None;
             }
-            let mut pad = self.hid.pad(slot)?;
-            self.hid_slot[slot] = true;
+            let index = self.hid_index(slot);
+            let mut pad = self.hid.pad(index)?;
+            self.hid_indices[slot] = Some(index);
             if slot == 0 {
                 for vk in scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
@@ -1398,6 +1405,7 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            self.hid_indices[slot] = None;
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return self.hid_pad(slot);
             }
@@ -1408,7 +1416,6 @@ mod host {
                 return self.hid_pad(slot);
             }
             self.empty_until[slot] = None;
-            self.hid_slot[slot] = false;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
@@ -1477,8 +1484,8 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            if self.hid_slot[slot] {
-                self.hid.rumble(slot, (low >> 8) as u8, (high >> 8) as u8);
+            if let Some(index) = self.hid_indices[slot] {
+                self.hid.rumble(index, (low >> 8) as u8, (high >> 8) as u8);
                 return;
             }
             let speeds = XINPUT_VIBRATION {
@@ -1640,6 +1647,22 @@ mod host {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
         }
+    }
+
+    #[test]
+    fn hid_pads_fill_slots_between_xinput_pads() {
+        let empty = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+        let mut host = Host {
+            empty_until: [None, empty, None, empty],
+            ..Host::default()
+        };
+        assert_eq!(host.hid_index(1), 0);
+        assert_eq!(host.hid_index(3), 1);
+
+        host.empty_until[0] = empty;
+        assert_eq!(host.hid_index(0), 0);
+        assert_eq!(host.hid_index(1), 1);
+        assert_eq!(host.hid_index(3), 2);
     }
 
     #[test]
