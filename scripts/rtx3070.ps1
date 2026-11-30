@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Play', 'Prewarm')][string]$Mode,
+    [ValidateRange(0, 999)][int]$Fps = 0,
     [switch]$DryRun
 )
 
@@ -63,14 +64,21 @@ $overrides = @{
     VICTORY_HOST_NVIDIA = '1'
 }
 
+# Use 1000 as the launcher's no-wait setting.
+$launcherFps = if ($Fps -eq 0) { 1000 } else { $Fps }
+if ($Fps -eq 0) {
+    # Use the title's own no-limit setting as well for an FPS comparison.
+    $overrides.VICTORY_TITLE_FPS = '0'
+}
+
 $params = @{
     Exe = $exe
     SeriesS = $true
     Dlss = 'performance'
-    Fps = 30
+    Fps = $launcherFps
     More = $overrides
     DryRun = $DryRun
-
+    CoupledFrameRate = $true
 }
 $params['PrepareOnly'] = $Mode -eq 'Prewarm'
 $params['WarmUsed'] = $params['PrepareOnly'] -and (Test-Path -LiteralPath (Join-Path $cache 'pipelines\early-pipelines.txt') -PathType Leaf)

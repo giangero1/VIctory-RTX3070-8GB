@@ -30,6 +30,8 @@ param(
     [switch]$FrameGen,
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30); the frame time is the layer's limit.
     [ValidateRange(1, 1000)][int]$Fps = 0,
+    # Also set the title's own frame limiter to the same rate.
+    [switch]$CoupledFrameRate,
     [switch]$PrepareOnly,
     [switch]$WarmUsed,
     [switch]$NoPrepare,
@@ -88,7 +90,13 @@ if ($Dlss -ne 'off') {
         Write-Host "No NVIDIA Streamline in $sl (set VICTORY_STREAMLINE_DIR, see README): running without DLSS."
     }
 }
-if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
+if ($CoupledFrameRate -and $Fps -gt 0) {
+    $settings.VICTORY_FRAME_INTERVAL_MS = if ($Fps -eq 1000) { '0' } else {
+        ([math]::Round(1000 / $Fps, 3)).ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
+} elseif ($Fps -gt 0) {
+    $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps)
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 
