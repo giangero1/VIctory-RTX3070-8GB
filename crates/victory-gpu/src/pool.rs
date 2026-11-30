@@ -1151,6 +1151,91 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a dedicated D3D12 adapter with DXGI memory accounting"]
+    fn d3d12_pressure_reclaims_dxgi_bytes_and_keeps_a_live_texture() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{
+            Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC}, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+        };
+
+        let (adapter, name, _) = victory_shader::emit::host::hardware_adapter().expect("dedicated adapter");
+        let monitor: IDXGIAdapter3 = adapter.cast().expect("DXGI adapter 3");
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: creating a D3D12 device on the adapter whose usage is queried below.
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let usage = || {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: valid output storage and the adapter's local segment.
+            unsafe { monitor.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.unwrap();
+            info.CurrentUsage
+        };
+        let make_heap = || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: a valid default-heap description on a live device.
+            unsafe { device.CreateHeap(&desc, &mut heap) }.unwrap();
+            heap
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2048,
+            Height: 2048,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut pool = Pool::new(SPARE, BLOCK);
+        let mut textures = Vec::new();
+        for _ in 0..5 {
+            let (piece, heap, _) = pool.take(BLOCK / 2, 1 << 16, 0, make_heap).expect("pool piece");
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: the texture fits in the allocated half of a compatible heap.
+            unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture) }
+                .unwrap();
+            textures.push((piece, texture.unwrap()));
+        }
+        let (live_piece, live) = textures.remove(0);
+        for (piece, texture) in textures {
+            drop(texture);
+            pool.give(piece, 0);
+        }
+        let budget = 5500 << 20;
+        let limit = pressure_spares(Some([budget, budget, 0, 0]), SPARE, false);
+        assert!(pool.reclaim(REST - 1, limit, true).is_empty());
+        assert_eq!(pool.blocks(), 3);
+        let before = usage();
+        let released = pool.reclaim(REST, limit, true);
+        assert_eq!(released.len(), 2);
+        drop(released);
+        let mut after = usage();
+        for _ in 0..20 {
+            if before.saturating_sub(after) >= 2 * BLOCK {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            after = usage();
+        }
+        println!("{name}: DXGI local usage {before} -> {after} bytes");
+        assert!(before.saturating_sub(after) >= 2 * BLOCK);
+        assert_eq!(pool.blocks(), 1);
+        assert!(pool.blocks[live_piece.block].is_some());
+        // SAFETY: plain queries of a live texture and device.
+        unsafe {
+            assert_eq!(live.GetDesc().Width, desc.Width);
+            assert!(device.GetDeviceRemovedReason().is_ok());
+        }
+    }
+
+    #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
         let mut pool: Pool<u32> = Pool::new(SPARE, BLOCK);
         let made = std::cell::Cell::new(0);
