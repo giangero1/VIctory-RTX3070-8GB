@@ -1,6 +1,6 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3) and from Sony pads on raw HID (DualShock 4, DualSense,
-//! DualSense Edge: [`hid`], in the slots XInput leaves free;
+//! (host slots 0-3) and from supported raw HID gamepads ([`hid`], in the
+//! slots XInput leaves free;
 //! `VICTORY_HID_PADS=0`: XInput only); while none is connected, the keyboard
 //! drives one stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device
 //! of its own too. A poll thread turns host state into readings (a new one
@@ -1369,7 +1369,7 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         /// The mouse's velocity (counts a second) and when it was last read.
         mouse: (f32, f32, Option<Instant>),
-        /// Sony pads on raw HID, in the slots XInput leaves free.
+        /// Raw HID gamepads, in the slots XInput leaves free.
         hid: hid::devices::Pads,
         /// The HID device index last read from each slot, for rumble.
         hid_indices: [Option<usize>; PADS],
@@ -1382,7 +1382,7 @@ mod host {
             self.empty_until[..slot].iter().flatten().count()
         }
 
-        /// A Sony pad in `slot`, when XInput has none there and
+        /// A supported HID pad in `slot`, when XInput has none there and
         /// `VICTORY_HID_PADS` allows them.
         fn hid_pad(&mut self, slot: usize) -> Option<PadState> {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

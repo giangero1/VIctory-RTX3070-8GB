@@ -1,4 +1,4 @@
-//! Sony pads (DualShock 4, DualSense, DualSense Edge) over raw HID, for
+//! Sony pads and the wired Game:Pad 4 over raw HID, for
 //! titles whose gamepads come from XInput only. The report layouts, button
 //! bits, hat values and the Bluetooth CRC follow the Linux kernel's
 //! `hid-playstation` driver (GPL-2.0, as this repository's licence allows
@@ -21,15 +21,12 @@ pub(super) enum Kind {
     DualSense,
 }
 
-/// The pads we know, by their USB ids (Sony `0x054c`): DualShock 4 v1
-/// (`0x05c4`) and v2 (`0x09cc`), DualSense (`0x0ce6`) and Edge (`0x0df2`).
+/// The pads we know by USB ID. The wired Game:Pad 4 uses the DualShock 4
+/// input layout.
 pub(super) fn kind(vid: u16, pid: u16) -> Option<Kind> {
-    if vid != 0x054c {
-        return None;
-    }
-    match pid {
-        0x05c4 | 0x09cc => Some(Kind::Ds4),
-        0x0ce6 | 0x0df2 => Some(Kind::DualSense),
+    match (vid, pid) {
+        (0x054c, 0x05c4 | 0x09cc) | (0x0c12, 0x0e15) => Some(Kind::Ds4),
+        (0x054c, 0x0ce6 | 0x0df2) => Some(Kind::DualSense),
         _ => None,
     }
 }
@@ -237,7 +234,9 @@ pub(super) mod devices {
         SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
     };
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-        GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HidD_GetAttributes, HidD_GetFeature, HidD_SetOutputReport,
+        GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HID_USAGE_GENERIC_GAMEPAD,
+        HID_USAGE_PAGE_GENERIC, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature,
+        HidD_GetPreparsedData, HidD_SetOutputReport, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -259,6 +258,7 @@ pub(super) mod devices {
     struct Pad {
         kind: Kind,
         bt: bool,
+        can_rumble: bool,
         path: String,
         /// As a number, so the pad (and the host source holding it) is Send.
         handle: usize,
@@ -288,8 +288,7 @@ pub(super) mod devices {
     }
 
     impl Pads {
-        /// The pad in `slot`, `None` while the slot is empty. Sony pads
-        /// take the slots XInput leaves free, in enumeration order.
+        /// The pad in `slot`, `None` while the slot is empty.
         pub(in crate::modules::gameinput) fn pad(&mut self, slot: usize) -> Option<PadState> {
             self.enumerate();
             let pad = self.pads.get(slot)?;
@@ -304,7 +303,7 @@ pub(super) mod devices {
         /// Motor speeds (0 to 255 each) to the pad in `slot`.
         pub(in crate::modules::gameinput) fn rumble(&mut self, slot: usize, left: u8, right: u8) {
             self.enumerate();
-            let Some(pad) = self.pads.get_mut(slot) else { return };
+            let Some(pad) = self.pads.get_mut(slot).filter(|pad| pad.can_rumble) else { return };
             let data = rumble(pad.kind, pad.bt, left, right, pad.seq);
             pad.seq = (pad.seq + 1) & 0xF;
             // SAFETY: our handle and a report of the pad's own size.
@@ -333,18 +332,17 @@ pub(super) mod devices {
                     break;
                 }
                 let Some(path) = path_of(set, &iface) else { continue };
-                // Sony's vendor id is in the device path (USB `vid_054c`,
-                // Bluetooth `vid&0002054c`): every other HID device (keyboards,
-                // mice, headsets) is passed over without being opened, which
-                // this once-a-second look would otherwise do to each of them.
-                if !path.to_ascii_lowercase().contains("054c") {
+                let id = path.to_ascii_lowercase();
+                let gamepad4 = id.contains("vid_0c12&pid_0e15");
+                // Skip other HID paths without opening those devices every second.
+                if !id.contains("054c") && !gamepad4 {
                     continue;
                 }
                 if self.pads.iter().any(|p| p.path == path) {
                     continue;
                 }
-                if let Some(pad) = open(&path) {
-                    tracing::info!(path = %path, kind = ?pad.kind, bt = pad.bt, "a Sony pad on raw HID");
+                if let Some(pad) = open(&path, gamepad4) {
+                    tracing::info!(path = %path, kind = ?pad.kind, bt = pad.bt, "a gamepad on raw HID");
                     self.pads.push(pad);
                 }
             }
@@ -377,16 +375,19 @@ pub(super) mod devices {
         Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path, len) }))
     }
 
-    /// Open one HID device; `None` when it is not a Sony pad we know or
+    /// Open one HID device; `None` when it is not a pad we know or
     /// cannot be opened. A Bluetooth pad is asked for its full reports (the
     /// feature read switches the DualShock from the minimal report; the
     /// DualSense starts reporting after a feature read and an output).
-    fn open(path: &str) -> Option<Pad> {
+    fn open(path: &str, gamepad4: bool) -> Option<Pad> {
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        // The Game:Pad 4 uses the Sony input layout. Keep it read-only
+        // because its output reports have not been verified.
+        let access = if gamepad4 { GENERIC_READ } else { GENERIC_READ | GENERIC_WRITE };
         // SAFETY: a null-terminated path; shared read/write, as other HID
         // clients (Steam, DS4Windows) open it too.
         let handle = unsafe {
-            CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+            CreateFileW(wide.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
         };
         if handle == INVALID_HANDLE_VALUE {
             return None;
@@ -394,7 +395,8 @@ pub(super) mod devices {
         let mut attrs = HIDD_ATTRIBUTES { Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32, ..Default::default() };
         // SAFETY: our handle and a sized attributes block.
         let ok = unsafe { HidD_GetAttributes(handle, &mut attrs) };
-        let kind = ok.then(|| kind(attrs.VendorID, attrs.ProductID)).flatten();
+        let kind = ok.then(|| kind(attrs.VendorID, attrs.ProductID)).flatten()
+            .filter(|_| !gamepad4 || is_gamepad_collection(handle));
         let Some(kind) = kind else {
             // SAFETY: our handle, not a pad we know.
             unsafe { CloseHandle(handle) };
@@ -450,7 +452,25 @@ pub(super) mod devices {
                 }
             }
         };
-        Some(Pad { kind, bt, path: path.to_string(), handle: handle as usize, state, alive, reader: Some(reader), seq: 0 })
+        Some(Pad { kind, bt, can_rumble: !gamepad4, path: path.to_string(), handle: handle as usize, state, alive, reader: Some(reader), seq: 0 })
+    }
+
+    /// The Game:Pad 4 also exposes a vendor-defined collection with the
+    /// same USB IDs. Only the standard gamepad collection supplies controls.
+    fn is_gamepad_collection(handle: HANDLE) -> bool {
+        let mut data = 0;
+        // SAFETY: our open handle and room for the preparsed data handle.
+        if !unsafe { HidD_GetPreparsedData(handle, &mut data) } {
+            return false;
+        }
+        let mut caps = HIDP_CAPS::default();
+        // SAFETY: valid preparsed data and an output structure of the right size.
+        let status = unsafe { HidP_GetCaps(data, &mut caps) };
+        // SAFETY: paired with the successful HidD_GetPreparsedData above.
+        unsafe { HidD_FreePreparsedData(data) };
+        status == HIDP_STATUS_SUCCESS
+            && caps.UsagePage == HID_USAGE_PAGE_GENERIC
+            && caps.Usage == HID_USAGE_GENERIC_GAMEPAD
     }
 }
 
@@ -611,11 +631,13 @@ mod tests {
     }
 
     #[test]
-    fn only_sony_pads_we_know_are_taken() {
+    fn only_known_hid_pads_are_taken() {
         assert_eq!(kind(0x054c, 0x05c4), Some(Kind::Ds4));
         assert_eq!(kind(0x054c, 0x09cc), Some(Kind::Ds4));
         assert_eq!(kind(0x054c, 0x0ce6), Some(Kind::DualSense));
         assert_eq!(kind(0x054c, 0x0df2), Some(Kind::DualSense));
+        assert_eq!(kind(0x0c12, 0x0e15), Some(Kind::Ds4)); // wired Game:Pad 4
+        assert_eq!(kind(0x0c12, 0x0e16), None); // do not accept the whole vendor range
         assert_eq!(kind(0x054c, 0x0ba0), None); // the wireless dongle
         assert_eq!(kind(0x045e, 0x028e), None); // an Xbox pad
     }
