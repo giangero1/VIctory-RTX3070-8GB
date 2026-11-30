@@ -31,6 +31,7 @@ param(
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30); the frame time is the layer's limit.
     [ValidateRange(1, 1000)][int]$Fps = 0,
     [switch]$PrepareOnly,
+    [switch]$WarmUsed,
     [switch]$NoPrepare,
     [switch]$DryRun,
     [hashtable]$More = @{}
@@ -111,7 +112,8 @@ if ($DryRun) {
         console = $console
         dlss = $Dlss
         fps = $Fps
-        prewarm = $PrepareOnly
+        prewarm = [bool]$PrepareOnly
+        warmUsed = [bool]$WarmUsed
         home = $env:VICTORY_HOME
         cache = $env:VICTORY_CACHE_DIR
         data = $env:VICTORY_DATA_DIR
@@ -145,7 +147,9 @@ if (-not $NoPrepare) {
             [IO.File]::WriteAllText($stampFile, $stamp)
         }
         Write-Host 'Compiling the pipelines earlier runs asked for (seconds, or minutes after a new build or driver)...'
-        & $victory warm 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ of \d+') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 2
+        $warmArgs = @('warm')
+        if ($WarmUsed) { $warmArgs += '--used' }
+        & $victory @warmArgs 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ of \d+') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 2
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally { Pop-Location; Remove-Item Env:VICTORY_HOST_WAVE -ErrorAction SilentlyContinue }
 }

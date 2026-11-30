@@ -73,6 +73,7 @@ $params = @{
 
 }
 $params['PrepareOnly'] = $Mode -eq 'Prewarm'
+$params['WarmUsed'] = $params['PrepareOnly'] -and (Test-Path -LiteralPath (Join-Path $cache 'pipelines\early-pipelines.txt') -PathType Leaf)
 $params['NoPrepare'] = $Mode -eq 'Play'
 
 if ($DryRun) {
