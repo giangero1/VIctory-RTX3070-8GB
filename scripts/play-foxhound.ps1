@@ -32,6 +32,7 @@ param(
     [ValidateRange(1, 1000)][int]$Fps = 0,
     [switch]$PrepareOnly,
     [switch]$NoPrepare,
+    [switch]$DryRun,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -101,8 +102,27 @@ if (Test-Path -LiteralPath $Exe -PathType Container) {
     $Exe = $found[0].FullName
 }
 # Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR'
+$paths = 'VICTORY_HOME', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+if ($DryRun) {
+    [ordered]@{
+        executable = $victory
+        game = $Exe
+        console = $console
+        dlss = $Dlss
+        fps = $Fps
+        prewarm = $PrepareOnly
+        home = $env:VICTORY_HOME
+        cache = $env:VICTORY_CACHE_DIR
+        data = $env:VICTORY_DATA_DIR
+        config = $env:VICTORY_CONFIG
+        streamline = $env:VICTORY_STREAMLINE_DIR
+        localAppData = $env:LOCALAPPDATA
+        settings = $settings
+    } | ConvertTo-Json -Depth 4
+    return
+}
+
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
@@ -121,13 +141,15 @@ if (-not $NoPrepare) {
         if ((Get-Content $stampFile -Raw -ErrorAction SilentlyContinue) -ne $stamp) {
             Write-Host 'Translating the title''s shaders (once per build: a few minutes, up to 15 on a first install; it uses the processor, not the card)...'
             & $victory shaders (Split-Path -Parent $Exe) 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ shaders in the cache') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 3
-            if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($stampFile, $stamp) }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            [IO.File]::WriteAllText($stampFile, $stamp)
         }
         Write-Host 'Compiling the pipelines earlier runs asked for (seconds, or minutes after a new build or driver)...'
         & $victory warm 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ of \d+') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 2
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally { Pop-Location; Remove-Item Env:VICTORY_HOST_WAVE -ErrorAction SilentlyContinue }
 }
-if ($PrepareOnly) { return }
+if ($PrepareOnly) { exit 0 }
 $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
@@ -135,3 +157,4 @@ Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
 try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
 finally { Pop-Location; $writer.Dispose() }
+exit $LASTEXITCODE
