@@ -116,6 +116,7 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        victory_hle::modules::xmem::reserve_low_spare();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();

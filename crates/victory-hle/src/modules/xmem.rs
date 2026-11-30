@@ -84,6 +84,54 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Virtual address space kept for the title's 32-bit reservations.
+const LOW_SPARE_BYTES: usize = 512 * MIB;
+static LOW_SPARE: Mutex<usize> = Mutex::new(0);
+
+fn reserve_low_address_space(size: usize) -> *mut c_void {
+    const MEM_TOP_DOWN: u32 = 0x0010_0000;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: this reserves address space without committing pages.
+    unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(), std::ptr::null(), size, MEM_RESERVE | MEM_TOP_DOWN,
+            PAGE_NOACCESS, &mut parameter, 1,
+        )
+    }
+}
+
+/// Keep a contiguous range below 4 GiB before driver initialization.
+pub fn reserve_low_spare() {
+    let mut spare = LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if *spare != 0 {
+        return;
+    }
+    let at = reserve_low_address_space(LOW_SPARE_BYTES);
+    if at.is_null() {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no low address space reserved for the title");
+    } else {
+        *spare = at as usize;
+        tracing::info!(at = format_args!("{at:p}"), mib = LOW_SPARE_BYTES / MIB, "reserved low address space for the title");
+    }
+}
+
+fn release_low_spare() -> bool {
+    let mut spare = LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the stored address names our own uncommitted reservation.
+    if *spare == 0 || unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } == 0 {
+        return false;
+    }
+    *spare = 0;
+    true
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -143,7 +191,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut allocate = || unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -158,11 +206,20 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    let mut at = allocate();
     if at.is_null() {
-        let error = std::io::Error::last_os_error();
-        if kind & MEM_COMMIT != 0 {
+        let mut error = std::io::Error::last_os_error();
+        if constrained && flags & ADDRESS_32BIT != 0 && release_low_spare() {
+            at = allocate();
+            if at.is_null() {
+                error = std::io::Error::last_os_error();
+            } else {
+                tracing::info!(size, at = format_args!("{at:p}"), "retried 32-bit XMem allocation using the reserved range");
+            }
+        }
+        if at.is_null() && kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
-        } else {
+        } else if at.is_null() {
             tracing::warn!(
                 size,
                 kind = format_args!("{kind:#x}"),
@@ -2812,6 +2869,40 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "reserve low address ranges only in a dedicated Windows test process"]
+    fn retries_the_title_startup_placeholder_when_low_addresses_are_full() {
+        let size = 185 * MIB;
+        reserve_low_spare();
+        let spare = *LOW_SPARE.lock().unwrap();
+        assert_ne!(spare, 0);
+        let mut other_reservations = Vec::new();
+        loop {
+            let at = reserve_low_address_space(size);
+            if at.is_null() {
+                break;
+            }
+            other_reservations.push(at);
+        }
+
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(), size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS,
+        );
+
+        for other in other_reservations {
+            // SAFETY: each address was reserved by this test, without committing it.
+            assert_ne!(unsafe { VirtualFree(other, 0, MEM_RELEASE) }, 0);
+        }
+        assert!(!at.is_null());
+        // SAFETY: release the synthetic placeholder after the test.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        let address = at as usize;
+        LOW_RESERVATIONS.lock().unwrap().retain(|&(base, _)| base != address);
+        assert!(address < spare + LOW_SPARE_BYTES && spare < address + size);
+        assert_eq!(*LOW_SPARE.lock().unwrap(), 0);
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
