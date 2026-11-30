@@ -1949,7 +1949,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// How near its budget the card's memory in use may come before
 /// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
 #[cfg(windows)]
-const REAL_MARGIN: u64 = 256 << 20;
+pub(crate) const REAL_MARGIN: u64 = 256 << 20;
 /// Since the start: askings of [`room`] that found room by the free space in
 /// texture blocks alone, with the card's memory in use at its budget.
 #[cfg(windows)]
