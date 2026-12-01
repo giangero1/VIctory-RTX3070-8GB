@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Play', 'Prewarm')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('Play', 'Prewarm', 'PrewarmAll')][string]$Mode,
+    # 0 = uncapped (no 30 fps title limiter); pass e.g. 60 or 30 to cap.
     [ValidateRange(0, 999)][int]$Fps = 0,
+    [ValidateSet('performance', 'balanced', 'quality')][string]$Dlss = 'performance',
     [switch]$DryRun
 )
 
@@ -49,11 +51,13 @@ $env:VICTORY_CONFIG = $config
 $env:VICTORY_STREAMLINE_DIR = $streamline
 $env:VICTORY_FIDELITYFX_DIR = $fidelity
 
+# Keep fast lockless faults (FAULT_UNLOCKED=1) and tight 8 GB VRAM residency
+# (POOL_SMALL=1, TEXTURE_ROOM_PERCENT=75, CARD_ROOM_FOR_TARGETS_MB=1024,
+# CARD_WINDOWS_MB=256), while preserving ABOVE_NORMAL helper priority
+# (play-foxhound.ps1 VICTORY_HELPER_PRIORITY=1) so list/submit workers are
+# not preempted by title spin-waits.
 $overrides = @{
-    VICTORY_AMBIENT = '1.3'
-    VICTORY_POOL_SMALL = '1'
-    VICTORY_TEXTURE_ROOM_PERCENT = '75'
-    VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1024'
+    VICTORY_AMBIENT = '0.8'
     VICTORY_HOST_WAVE = '32'
     VICTORY_LEVELS_ON_DEMAND = '0'
     VICTORY_FRAMEGEN = '0'
@@ -61,28 +65,46 @@ $overrides = @{
     VICTORY_HW_RT = '0'
     VICTORY_INPLACE = '0'
     VICTORY_RIPE_BLOCKS = '0'
-    VICTORY_ROOM_REAL = '1'
+    VICTORY_POOL_SMALL = '1'
+    VICTORY_CARD_WINDOWS_MB = '256'
+    VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1024'
+    VICTORY_TEXTURE_ROOM_PERCENT = '75'
+    VICTORY_TEXTURE_STAGE_MS = '16'
+    VICTORY_CARD_AWAKE = '1'
     VICTORY_HOST_NVIDIA = '1'
+    VICTORY_WAIT_RESIDENT = '0'
+    VICTORY_ROOM_BY_BLOCKS = '1'
+    VICTORY_PIPELINE_WORKERS = '8'
+    VICTORY_PIPELINE_WAIT_MS = '500'
+    VICTORY_SCREEN_WAIT_MS = '10000'
+    VICTORY_FAULT_UNLOCKED = '1'
+    VICTORY_SUBMIT_SPLIT = '0'
+    VICTORY_ASK_FIRST = '0'
+    VICTORY_OFF_LINE = '0'
+    VICTORY_TEXSPK_PASS_MS = '0'
+    VICTORY_PASSES_HOT = '0'
+    VICTORY_GUARD_BATCH = '0'
+    VICTORY_GUARD_HOT = '0'
+    VICTORY_STORE_BESIDE = '0'
 }
-
-# Use 1000 as the launcher's no-wait setting.
-$launcherFps = if ($Fps -eq 0) { 1000 } else { $Fps }
-if ($Fps -eq 0) {
-    # Use the title's own no-limit setting as well for an FPS comparison.
+$launcherFps = if ($Fps -eq 0) {
     $overrides.VICTORY_TITLE_FPS = '0'
+    1000
+} else {
+    $Fps
 }
 
 $params = @{
     Exe = $exe
     SeriesS = $true
-    Dlss = 'performance'
+    Dlss = $Dlss
     Fps = $launcherFps
+    CoupledFrameRate = $true
     More = $overrides
     DryRun = $DryRun
-    CoupledFrameRate = $true
 }
-$params['PrepareOnly'] = $Mode -eq 'Prewarm'
-$params['WarmUsed'] = $params['PrepareOnly'] -and (Test-Path -LiteralPath (Join-Path $cache 'pipelines\early-pipelines.txt') -PathType Leaf)
+$params['PrepareOnly'] = $Mode -in 'Prewarm', 'PrewarmAll'
+$params['WarmUsed'] = ($Mode -eq 'Prewarm') -and (Test-Path -LiteralPath (Join-Path $cache 'pipelines\early-pipelines.txt') -PathType Leaf)
 $params['NoPrepare'] = $Mode -eq 'Play'
 
 if ($DryRun) {
