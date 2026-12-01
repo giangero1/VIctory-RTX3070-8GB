@@ -575,8 +575,98 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+thread_local! {
+    /// First 16 hex digits of the container's BLAKE3 hash ([`with_program`]).
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The wave-wide form as the last resort ([`with_wide_fallback`]).
+    static WIDE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with `hash` (16 hex digits of the container's BLAKE3) as the
+/// program being translated, restoring the previous value on return or unwind.
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    struct Restore(String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROGRAM.with_borrow_mut(|p| *p = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = PROGRAM.with_borrow_mut(|p| {
+        let old = p.clone();
+        hash.clone_into(p);
+        old
+    });
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Reflection & screen-probe compute shaders that produce green/glitter
+/// artifacts under wave-wide fallback, skipped by default.
+const WIDE_SKIP_DEFAULT: [&str; 20] = [
+    "068786c4b7e04851", "0ffd3b911e35e7d0", "1069ceb574bc92ca", "34992f2b65a789a5", "3c9d23fa83d63d43",
+    "4031c6c05fa7ec48", "441c0b3940ddfa2d", "6547aeeef562cc81", "7168dd781ca7efb9", "71883e40620a567a",
+    "780546beec578f2c", "81c535cf85fd9fd5", "cdaa46da629ca631",
+    "0f9382de73901605", "5964b734c70b91eb", "be1e7049f0bd75d0", "c44697c4f620d86e", "ca91c1392fd098a4",
+    "d5f6125b52723fc9", "f76abe011ea678b3",
+];
+
+fn wide_fallback_skipped() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_WAVE_WIDE_FALLBACK_SKIP") {
+        Err(_) => WIDE_SKIP_DEFAULT.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) => v
+            .split([',', '+'])
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect(),
+    });
+    !list.is_empty()
+        && PROGRAM.with(|p| {
+            let p = p.borrow();
+            !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+        })
+}
+
+fn wide_fallback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_FALLBACK").is_none_or(|v| v != "0"))
+}
+
+fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
+    let before = WIDE_FALLBACK.replace(true);
+    let out = f();
+    WIDE_FALLBACK.set(before);
+    out
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let strict = emit_inner(c, native, p, st, io, res);
+    if matches!(
+        &strict,
+        Err(ShaderError::Unsupported { what, .. })
+            if *what == "no wave32 lowering for this wave64 program"
+    ) && lower::host_max_wave() == 32
+        && wide_fallback_on()
+        && !wide_fallback_skipped()
+        && std::env::var_os("VICTORY_WAVE_WIDE").is_none()
+    {
+        let wide = with_wide_fallback(|| emit_inner(c, native, p, st, io, res));
+        if wide.is_ok() {
+            return wide;
+        }
+    }
+    strict
+}
+
+fn emit_inner(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -735,7 +825,7 @@ pub fn emit(
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        let wide_on = WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().

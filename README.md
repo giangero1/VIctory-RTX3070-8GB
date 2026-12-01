@@ -1,8 +1,8 @@
-# VIctory-RTX3070-8GB (`v3.1`)
+# VIctory-RTX3070-8GB (`v3.2`)
 
-An experimental, community-tuned compatibility layer for **8 GB NVIDIA RTX GPUs (RTX 3070 8 GB, Wave32) and Ryzen 5000 / 5800X3D CPUs** — built on **`readmet3xt-lab/foxhound` + Wave64 folding & Wave32 visual fixes + RDNA2 DWORD address alignment (`vmem_align4`) + 8 GB anti-paging limits + non-blocking GameInput HID/XInput rumble**.
+An experimental, community-tuned compatibility layer for **8 GB NVIDIA RTX GPUs (RTX 3070 8 GB, Wave32) and Ryzen 5000 / 5800X3D CPUs** — built on **`readmet3xt-lab/foxhound` + Wave64 folding & Wave32 visual/lighting parity + RDNA2 DWORD address alignment (`vmem_align4`) + 8 GB anti-paging limits + non-blocking GameInput HID/XInput rumble**.
 
-> *(Previous baselines are preserved at tags [`v3`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3), [`v2`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2) / [`v2-trustno1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2-trustno1), and [`v1-m12-stable`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v1-m12-stable).)*
+> *(Previous baselines are preserved at tags [`v3.1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.1), [`v3`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3), [`v2`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2) / [`v2-trustno1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2-trustno1), and [`v1-m12-stable`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v1-m12-stable).)*
 
 > [!IMPORTANT]
 > **Legal & Asset Notice (No Game Files Included)**
@@ -43,6 +43,18 @@ Tested on Windows 10 (`build 19045`) after shader & pipeline warming:
 
 ---
 
+## What's New in `v3.2` (`v2` Lighting, Cubemap & Visual Parity Pass)
+
+Built on `v3.1` (`a0f6abf6`), bringing `VIctory-NVIDIA`'s remaining shader, lighting, cubemap, and texture fixes onto the stutter-free Foxhound runtime (`3,509` of `3,509` early pipelines warmed, **`0` failed/dropped runtime shaders**, `9,351 draws/frame` verified on the sunlit deck save):
+
+1. **Wave-Wide Fallback & Zero Dropped Compute Shaders (`emit/mod.rs`, `shader_cache.rs`):** Enables `VICTORY_WAVE_WIDE_FALLBACK` (while skipping the 20 reflection/screen-probe passes in `WIDE_SKIP_DEFAULT` to avoid green/glitter artifacts), recovering the final previously dropped compute shader (`b8f3f7979d6bbc50`).
+2. **Cube-Array Slice & Face Decoding (`emit/lower/cube_array.rs`, `emit/lower.rs`, `emit/host.rs`):** Infers `TextureCubeArray` sites, unpacks `8 * slice + face` (`face & 7`, `face >> 3`) with RDNA2 face clamping, and scales `image_get_resinfo` cube counts cleanly.
+3. **NaN-Safe Compose & Pixel HDR Range Clamp (`compose.rs`, `emit/lower.rs`):** Enables `VICTORY_COMPOSE_NAN` and `VICTORY_HDR_CLAMP` (`[-65024, 65024]`) to prevent NaN/`+Inf` overflow black specks and blobs in tonemapped targets.
+4. **1D, 3D & Cube Neutral Stand-Ins + Deferred Flip Pinning (`descriptor/host.rs`, `draw.rs`):** Enables `VICTORY_NEUTRAL_ALL_KINDS` so unuploaded 1D/3D/Cube/CubeArray textures show `0x80` gray stand-ins instead of `0` black nulls, and pins deferred descriptor flips (`prepare_texture_slot`) to the uploaded view key.
+5. **Sunlit Outdoor Lighting & Sharpness Defaults (`scripts/rtx3070.ps1`):** Defaults to **`-Dlss quality`** (`0.6667x` internal sharpness matching `v2`) and pairs `VICTORY_BVH_MISS=1` (prevents purple foliage corruption) with **`VICTORY_SHADOW_RAYS_LIT=1`** (stops `CS_RaytraceShadows` from forcing sunlit outdoors into permanent shadow occlusion).
+
+---
+
 ## What's New in `v3.1` (Visual & Shader Accuracy Pass)
 
 Built on `v3` (`7055988d`), keeping all `v3` frame-pacing and 8 GB VRAM wins intact while fixing missing Wave32 shaders, lighting artifacts, and dropped meshlets (`45,000` shaders translated, `3,505/3,506` early pipelines warmed, `18 FPS` / `54.9 ms` on the deck vs `14 FPS` / `72.3 ms` on `v2`, `0` frames > 100 ms):
@@ -71,10 +83,10 @@ Built on `v3` (`7055988d`), keeping all `v3` frame-pacing and 8 GB VRAM wins int
 
 ## Known Issues & Work in Progress
 
-- **Remaining Graphical Bugs:** Visuals and lighting are substantially improved in `v3.1`, though minor upstream bugs remain (`b8f3f7979d6bbc50` compute shader still dropped on Wave32; black beach sand upstream).
-- **Skipped Ray Tracing & Heavy Passes:** Real RT lighting is off (`VICTORY_HW_RT=0`, `VICTORY_BVH_MISS=1`; `VICTORY_LEAVE_OUT` skips the decal heap defragmentation and heat-haze passes), relying on `VICTORY_AMBIENT` fallback lighting.
-- **Untranslated Shaders:** Only 1 runtime compute shader (`b8f3f7979d6bbc50`) failed Wave32 lowering in deck testing (`VICTORY_HOST_WAVE=32`).
-- **Experimental Scope:** Primarily tested through menus, prologue, and the opening boat drive; extended open-world missions remain WIP.
+- **Remaining Graphical Bugs:** Lighting, colors, cubemaps, and textures now match `v2` closely in `v3.2` (`0` shaders refused during prewarm / deck runtime). Note `VICTORY_SHADOW_RAYS_LIT=1` can occasionally show faint 16×16 dotted noise in deep indoor shade (unset it in `rtx3070.ps1` if preferred); minor upstream artifacts such as black beach sand may still occur.
+- **Skipped Ray Tracing & Heavy Passes:** Real RT lighting is off (`VICTORY_HW_RT=0`, `VICTORY_BVH_MISS=1`, `VICTORY_SHADOW_RAYS_LIT=1`; `VICTORY_LEAVE_OUT` skips the decal heap defragmentation and heat-haze passes), relying on `VICTORY_AMBIENT` fallback lighting.
+- **Untranslated Shaders:** `0` runtime shaders refused Wave32 lowering in `v3.2` prewarm (`3,509` of `3,509` pipelines compiled, `warm-bad.txt` = `0` bytes).
+- **Experimental Scope:** Primarily tested through menus, prologue, sunny deck, and the opening boat drive; extended open-world missions remain WIP.
 
 ---
 
@@ -98,9 +110,9 @@ Built on `v3` (`7055988d`), keeping all `v3` frame-pacing and 8 GB VRAM wins int
    ```powershell
    .\scripts\rtx3070.ps1 -Mode Prewarm
    ```
-3. **Play (`Series S`, DLSS Performance, uncapped `-Fps 0`):**
+3. **Play (`Series S`, DLSS Quality, uncapped `-Fps 0`):**
    ```powershell
-   .\scripts\rtx3070.ps1 -Mode Play -Fps 0 -Dlss performance
+   .\scripts\rtx3070.ps1 -Mode Play -Fps 0 -Dlss quality
    ```
 
 *(Optional diagnostics: set `$env:VICTORY_STALL_MS = '140'` before launching if you want frame-stall thread stack dumps in logs.)*

@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Play', 'Prewarm', 'PrewarmAll')][string]$Mode,
     # 0 = uncapped (no 30 fps title limiter); pass e.g. 60 or 30 to cap.
     [ValidateRange(0, 999)][int]$Fps = 0,
-    [ValidateSet('performance', 'balanced', 'quality')][string]$Dlss = 'performance',
+    [ValidateSet('performance', 'balanced', 'quality')][string]$Dlss = 'quality',
     [switch]$DryRun
 )
 
@@ -64,6 +64,9 @@ $overrides = @{
     VICTORY_FSR_FRAMEGEN = '0'
     VICTORY_HW_RT = '0'
     VICTORY_BVH_MISS = '1'
+    # Keep BVH misses safe against purple foliage without putting sunlit
+    # outdoors in permanent ray-traced shadow occlusion (`v2` sunlit look).
+    VICTORY_SHADOW_RAYS_LIT = '1'
     VICTORY_INPLACE = '0'
     VICTORY_RIPE_BLOCKS = '0'
     VICTORY_POOL_SMALL = '1'
