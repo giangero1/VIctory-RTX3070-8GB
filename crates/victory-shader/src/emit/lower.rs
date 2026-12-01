@@ -24,6 +24,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+mod trips;
 
 type Why = &'static str;
 
@@ -364,6 +365,8 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
+    every_lane: Option<Vec<bool>>,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -412,6 +415,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers whose trip count the program fixes ([`trips::constant_trip`]).
+    trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
@@ -479,7 +484,7 @@ fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
-fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
+pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     lane_regions_of(st, false)
 }
 
@@ -1304,6 +1309,7 @@ thread_local! {
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
@@ -1365,6 +1371,16 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
+/// Lowers a folded program (`crate::fold`): one host wave is one console wave, so a mask
+/// written in a block every lane runs is a ballot of every console lane's bit, whatever
+/// lanes it holds outside EXEC ([`Lower::mask_dword`]).
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    let was = FOLDED.replace(true);
+    let r = f();
+    FOLDED.set(was);
+    r
+}
+
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
     let r = f();
@@ -2079,6 +2095,7 @@ impl<'a> Lower<'a> {
             },
             exchange,
             clane: None,
+            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             pair: None,
             halves,
             wave_base: None,
@@ -2117,6 +2134,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
             abort: None,
         }
     }
@@ -2280,7 +2298,7 @@ impl<'a> Lower<'a> {
                         .bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left)
                 }
             };
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -2713,6 +2731,11 @@ impl<'a> Lower<'a> {
         if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
             return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
         }
+        // Nor any other dword the translation adds (a wave counter, exchange dwords): a module
+        // declaring more than 32 KiB of group-shared memory does not validate.
+        if self.s.lds_dwords > HOST_LDS_DWORDS {
+            return Err(unsupported(0, "LDS past the host's 32 KiB"));
+        }
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
@@ -2761,6 +2784,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_trips();
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -3664,7 +3688,7 @@ impl<'a> Lower<'a> {
             return Err("a global address not in VGPRs");
         };
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
+            let v = inst.read(Reg::V(areg + u16::from(k))).ok_or("a global address")?;
             l.i32_of(v)
         };
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
@@ -3700,7 +3724,7 @@ impl<'a> Lower<'a> {
             for k in 0..n {
                 let x = self.s.m.extract(c, r, u32::from(k));
                 let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+                self.write(inst, Reg::V(reg + u16::from(k)), x, guard);
             }
             return Ok(());
         }
@@ -3904,7 +3928,8 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
+            || self.every_lane.as_ref().is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
@@ -4047,13 +4072,13 @@ impl<'a> Lower<'a> {
                 let x = self.src0.expect("checked");
                 self.as_float(x)
             }
-            Operand::Vector { reg, .. } | Operand::Scalar { code: reg, .. }
+            Operand::Vector { .. } | Operand::Scalar { .. }
                 if !matches!(op, Operand::Scalar { code: NULL, .. }) =>
             {
-                let r = if matches!(op, Operand::Vector { .. }) {
-                    Reg::V(reg)
-                } else {
-                    Reg::S(reg)
+                let r = match op {
+                    Operand::Vector { reg, .. } => Reg::V(reg),
+                    Operand::Scalar { code, .. } => Reg::S(code),
+                    _ => unreachable!(),
                 };
                 let val = inst.read(r).ok_or("an unread operand")?;
                 match self.floats.get(&val) {
@@ -5493,6 +5518,37 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// The value an image store at `inst` writes to all four channels from
+    /// VGPRs `reg..reg + 4`, if it is one word assembled from bit fields.
+    fn packed_word(&self, inst: &Inst, reg: u16) -> Option<Value> {
+        let writer = |v: Value| {
+            self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { return v };
+                let Fields::Valu(f) = &w.fields else { return v };
+                match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => match w.read(Reg::V(reg)) {
+                        Some(from) => v = from,
+                        None => return v,
+                    },
+                    _ => return v,
+                }
+            }
+            v
+        };
+        let first = source(inst.read(Reg::V(reg))?);
+        for k in 1..4u16 {
+            if source(inst.read(Reg::V(reg + k))?) != first {
+                return None;
+            }
+        }
+        const ASSEMBLY: [&str; 7] =
+            ["v_or_b32", "v_or3_b32", "v_lshl_or_b32", "v_and_or_b32", "v_bfi_b32", "v_perm_b32", "v_alignbit_b32"];
+        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -5509,7 +5565,7 @@ impl<'a> Lower<'a> {
         };
         (0..n)
             .map(|k| {
-                let v = inst.read(Reg::V(reg + k)).ok_or("an unread operand")?;
+                let v = inst.read(Reg::V(reg + u16::from(k))).ok_or("an unread operand")?;
                 self.i32_of(v)
             })
             .collect()
@@ -5558,7 +5614,7 @@ impl<'a> Lower<'a> {
         };
         // ... of the thread's place: its x, or x | y (| z), as the program entered with them
         let input = |v: Value| p.inputs.iter().find(|i| i.1 == v).and_then(|i| match i.0 {
-            Reg::V(c @ 0..=2) => Some(c),
+            Reg::V(c @ 0..=2) => u8::try_from(c).ok(),
             _ => None,
         });
         let mut parts: Vec<u8> = Vec::new();
@@ -8766,6 +8822,33 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
+            "v_add_f64" | "v_mul_f64" => {
+                // The host's doubles round and keep denormals as the console's do (IEEE,
+                // to nearest): the wave sums of doubles the volumetrics programs spell out
+                // with DPP, then any other use.
+                if v.clamp || v.omod != 0 {
+                    return Err("a 64-bit float result modifier");
+                }
+                let (alo, ahi) = self.f64_pair(inst, 0)?;
+                let (blo, bhi) = self.f64_pair(inst, 1)?;
+                self.s.flags |= flags::DOUBLES;
+                let f64t = self.s.m.double();
+                let i32t = self.s.t.i32;
+                let split_ty = self.s.m.named_struct("dx.types.splitdouble", vec![i32t, i32t]);
+                let a = self.s.op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[alo, ahi]);
+                let b = self.s.op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[blo, bhi]);
+                let op = if name == "v_add_f64" { Bin::Add } else { Bin::Mul };
+                let r = self.s.m.bin(c, op, a, b);
+                let split = self.s.op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[r]);
+                let lo = self.s.m.extract(c, split, 0);
+                let hi = self.s.m.extract(c, split, 1);
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("a 64-bit result");
+                };
+                self.write(inst, Reg::V(reg), lo, guard);
+                self.write(inst, Reg::V(reg + 1), hi, guard);
+                Ok(())
+            }
             "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
                 let n = s(self, 0)?;
                 let x = self.src64(inst, 1)?;
@@ -8860,7 +8943,7 @@ impl<'a> Lower<'a> {
                 let indexed_src = name != "v_movreld_b32";
                 let value = if indexed_src {
                     let mut r = self.s.m.i32(0);
-                    for k in 0..=255u8.saturating_sub(sreg) {
+                    for k in 0..=(crate::ir::MAX_VGPRS - 1).saturating_sub(sreg) {
                         let Some(x) = inst.read(Reg::V(sreg + k)) else {
                             break;
                         };
@@ -8876,7 +8959,7 @@ impl<'a> Lower<'a> {
                 if name == "v_movrels_b32" {
                     return int(self, value);
                 }
-                for k in 0..=255u8.saturating_sub(dreg) {
+                for k in 0..=(crate::ir::MAX_VGPRS - 1).saturating_sub(dreg) {
                     let Some(_) = inst.write(Reg::V(dreg + k)) else {
                         break;
                     };
@@ -9473,8 +9556,10 @@ impl<'a> Lower<'a> {
             "v_permlane16_b32" | "v_permlanex16_b32" => {
                 // RDNA2 ISA 12.12: each nibble of {src2, src1} selects a lane
                 // in this row of 16, or the other row of the same 32-lane half.
-                // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects.
-                if v.abs != 0 || v.neg != 0 || v.opsel & !3 != 0 {
+                // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects;
+                // OP_SEL[2:3] (src2 and the result) select nothing in a 32-bit operation
+                // (`v_permlanex16_b32 v3, v2, -1, -1` with OP_SEL 0b1001, InstanceCulling).
+                if v.abs != 0 || v.neg != 0 {
                     return Err("permlane input modifiers");
                 }
                 self.cross_lane(false)?;
@@ -9683,11 +9768,12 @@ impl<'a> Lower<'a> {
                         };
                         let c = self.cur;
                         let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+                        // Use a single select: a nested select of hi inside lo can be
+                        // miscompiled on NVIDIA drivers when the lower half is active.
+                        let none_lo = self.s.m.cmp(c, pred::EQ, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        let upper = self.s.m.bin(c, Bin::And, none_lo, in_hi);
+                        self.s.m.select(c, upper, hi, lo)
                     }
                 } else {
                     mine
@@ -11530,7 +11616,7 @@ impl<'a> Lower<'a> {
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
     /// results keep the register's high half (GFX10).
-    fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
+    fn low_half(&mut self, inst: &Inst, reg: u16, x: V) -> V {
         let c = self.cur;
         let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
             Some(Ok(o)) => o,
@@ -11587,7 +11673,7 @@ impl<'a> Lower<'a> {
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+                regs.extend((0..dwords).map(|k| reg + u16::from(k)));
             }
         }
         // Full 32-bit address VGPR at `reg_idx` (offset, bias, z-compare).
@@ -11776,11 +11862,26 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // One word put together from bit fields and written to all four channels
+            // is a packed texel (e.g. TAA resolve's R9G9B9E5 into R32_UINT); avoid NaN-to-0.
+            if !*d16 && let Some(word) = self.packed_word(inst, reg) {
+                let x = self.i32_of(word)?;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
+                let at = self.begin_guarded(guard);
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend([x; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
-                let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
+                let v = inst.read(Reg::V(reg + u16::from(r))).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
@@ -11858,7 +11959,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -11972,7 +12073,7 @@ impl<'a> Lower<'a> {
                         &[h, sh, cs[0], cs[1], cs[2], clamped],
                     );
                     let x = self.as_int(lod);
-                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    self.write(inst, Reg::V(reg + k as u16), x, guard);
                 }
                 return Ok(());
             }
@@ -12350,6 +12451,45 @@ impl<'a> Lower<'a> {
                     } else {
                         args.extend(&os[..2]);
                         args.push(self.s.m.i32(dmask.trailing_zeros()));
+                        // CS_Tiling_Generate_Opaque: gather stencil-plane SRV as uint bits
+                        // when an integer view is bound; keep float form for float views.
+                        if name == "image_gather4_lz"
+                            && *dmask == 2
+                            && !*d16
+                            && kind == 2
+                            && inst.machine.offset == 0xe4
+                            && sampler_choice.is_none()
+                            && matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads == [8, 8, 1])
+                            && super::container::hash(&self.x.native.code)
+                                == [
+                                    0x76, 0xc2, 0xab, 0xcc, 0x80, 0x31, 0xf7, 0x0e,
+                                    0xf2, 0x99, 0x06, 0x84, 0x05, 0x39, 0x5f, 0xc0,
+                                ]
+                            && let Some((integer, _)) = self.integer_view(src)?
+                        {
+                            let Operand::Vector { reg, .. } = *data else {
+                                return Err("a gather result");
+                            };
+                            let int_handle = self.handle(site, src, false, (props.0, (4 << 8) | 5))?;
+                            let (ui, fp, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+                            self.s.m.terminate(c, Term::CondBr(integer, ui, fp));
+                            let int_ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+                            let float = self.s.op(fp, "textureGather.f32", Attr::ReadOnly, self.s.t.res_ret, 73, &args);
+                            args[0] = int_handle;
+                            let uint = self.s.op(ui, "textureGather.i32", Attr::ReadOnly, int_ret, 73, &args);
+                            self.s.m.terminate(ui, Term::Br(join));
+                            self.s.m.terminate(fp, Term::Br(join));
+                            self.cur = join;
+                            for ch in 0..4 {
+                                let u = self.s.m.extract(ui, uint, ch);
+                                let f = self.s.m.extract(fp, float, ch);
+                                let bits = self.s.m.cast(fp, Cast::Bitcast, f, self.s.t.i32);
+                                let v = self.s.m.phi(join, self.s.t.i32);
+                                self.s.m.set_phi(v, vec![(u, ui), (bits, fp)]);
+                                self.write(inst, Reg::V(reg + u16::from(ch as u8)), v, guard);
+                            }
+                            return Ok(());
+                        }
                         call_sample(self, "textureGather.f32", 73, &args, &mut gathered)
                     }
                 }
@@ -12419,7 +12559,7 @@ impl<'a> Lower<'a> {
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -12542,7 +12682,7 @@ impl<'a> Lower<'a> {
             return Err("a buffer address");
         };
         let vaddr = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a buffer address")?;
+            let v = inst.read(Reg::V(areg + u16::from(k))).ok_or("a buffer address")?;
             l.i32_of(v)
         };
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
@@ -12622,7 +12762,7 @@ impl<'a> Lower<'a> {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = self.cbuffer_dword(h, a);
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -12903,7 +13043,7 @@ impl<'a> Lower<'a> {
                 xs = self.d16_channels(f, xs)?;
             }
             for (k, x) in xs.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -12999,14 +13139,14 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                self.write(inst, Reg::V(reg + k as u16), x.expect("a channel"), guard);
             }
             return Ok(());
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
             let x = self.as_int(x);
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -13448,12 +13588,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        let limit = self.loop_cap(to);
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
@@ -13463,6 +13598,37 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    fn loop_cap(&self, h: usize) -> u32 {
+        let own = self.trips.get(&h).copied().unwrap_or(0);
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
+            LOOP_LIMIT => own.max(1 << 12),
+            named => named,
+        }
+    }
+
+    fn find_trips(&mut self) {
+        let p = self.x.p;
+        let defs = trips::defs(p);
+        let reach = |l: &Self, q: usize| l.block[q].is_some();
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for h in headers {
+            let (back, entries): (Vec<usize>, Vec<usize>) = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| reach(self, q))
+                .partition(|&q| self.rpo[h] <= self.rpo[q]);
+            if let [latch] = back[..]
+                && let Some(n) = trips::constant_trip(p, &defs, h, latch, &entries)
+            {
+                self.trips.insert(h, n);
+            }
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -13532,7 +13698,8 @@ impl<'a> Lower<'a> {
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
+        let folded = FOLDED.get();
+        let mut work: Vec<Value> = if strict || folded {
             self.read_phis.iter().copied().collect()
         } else {
             Vec::new()
@@ -13542,7 +13709,8 @@ impl<'a> Lower<'a> {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                let taken = strict || st.masks.contains_key(&a) || st.highs.contains_key(&a);
+                if taken && self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
                     work.push(a);
                 }
             }

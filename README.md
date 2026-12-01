@@ -1,8 +1,8 @@
-# VIctory-RTX3070-8GB (`v3`)
+# VIctory-RTX3070-8GB (`v3.1`)
 
-An experimental, community-tuned compatibility layer for **8 GB NVIDIA RTX GPUs (RTX 3070 8 GB, Wave32) and Ryzen 5000 / 5800X3D CPUs** — built on **`readmet3xt-lab/foxhound` + RDNA2 DWORD address alignment (`vmem_align4`) + 8 GB anti-paging limits + non-blocking GameInput HID/XInput rumble**.
+An experimental, community-tuned compatibility layer for **8 GB NVIDIA RTX GPUs (RTX 3070 8 GB, Wave32) and Ryzen 5000 / 5800X3D CPUs** — built on **`readmet3xt-lab/foxhound` + Wave64 folding & Wave32 visual fixes + RDNA2 DWORD address alignment (`vmem_align4`) + 8 GB anti-paging limits + non-blocking GameInput HID/XInput rumble**.
 
-> *(Previous baselines are preserved at tags [`v2`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2) / [`v2-trustno1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2-trustno1) and [`v1-m12-stable`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v1-m12-stable).)*
+> *(Previous baselines are preserved at tags [`v3`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3), [`v2`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2) / [`v2-trustno1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2-trustno1), and [`v1-m12-stable`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v1-m12-stable).)*
 
 > [!IMPORTANT]
 > **Legal & Asset Notice (No Game Files Included)**
@@ -43,6 +43,19 @@ Tested on Windows 10 (`build 19045`) after shader & pipeline warming:
 
 ---
 
+## What's New in `v3.1` (Visual & Shader Accuracy Pass)
+
+Built on `v3` (`7055988d`), keeping all `v3` frame-pacing and 8 GB VRAM wins intact while fixing missing Wave32 shaders, lighting artifacts, and dropped meshlets (`45,000` shaders translated, `3,505/3,506` early pipelines warmed, `18 FPS` / `54.9 ms` on the deck vs `14 FPS` / `72.3 ms` on `v2`, `0` frames > 100 ms):
+
+1. **Wave64 Exact Folding (`crates/victory-shader/src/fold.rs`, `emit/mod.rs`, `emit/lower.rs`):** Ports `VIctory-NVIDIA` Wave64 folding (`8f0a0c2`, `a91133e`, `05d1c56`, `b8f365a`, `38c1d10`), preferring exact Wave32 forms first and keeping `lightAtlas` on local waves (`UNFOLDED_BY_DEFAULT`). Recovers 5 of 6 compute shaders previously dropped on Foxhound (`eae3498e6553afa8`, `a1bf269d5b19f025`, `1f1fbd86759b3da2`, `6b82bc7d22016cb5` `CS_CollectTriangles_Meshlets`, and `6871d6e4b3ac9a10`).
+2. **No White Dot Grid in Shade + Purple Foliage Fix (`emit/intersect.rs`, `scripts/rtx3070.ps1`):** Enables `VICTORY_BVH_MISS=1` and treats `CS_RaytraceShadows*` node tests as occluded while BVH building is off (eliminates white firefly dot grids in shaded interiors/railings).
+3. **Full Constant-Trip PBR/IBL Loops (`emit/lower/trips.rs`, `emit/lower.rs`):** Exempts compile-time constant-trip loops (`PS_IntegrateEnvBRDF` 256/512 iterations) from the 128-iteration pixel loop cap.
+4. **Packed Integer TAA Stores (`emit/lower.rs`):** Stores bitfield-packed words via `textureStore.i32` rather than `f32` to avoid NaN-to-0 black splotches.
+5. **80×45 Tile-Classifier Stencil SRVs & `readfirstlane` Fix (`descriptor/host.rs`, `emit/lower.rs`):** Emits `textureGather.i32` for `X24_TYPELESS_G8_UINT` stencil SRVs and replaces the nested `readfirstlane` `select` (`fxceless/victory-fork` `#1518`, `#1519`).
+6. **X-Only Mesh Indirect Dispatches (`crates/victory-gpu/src/indirect.rs`, `indirect/batch.rs`):** Clamps X-only mesh indirect records to `(X, 1, 1)` with `X * 128` cost (`readmet3xt-lab/foxhound` `#257`).
+
+---
+
 ## Key Fixes in `v3`
 
 1. **Non-Blocking PlayStation HID & XInput Rumble (`crates/victory-hle/src/modules/gameinput/`):**
@@ -58,9 +71,9 @@ Tested on Windows 10 (`build 19045`) after shader & pipeline warming:
 
 ## Known Issues & Work in Progress
 
-- **Remaining Graphical Bugs:** Visuals are cleaner in `v3` than `v2` thanks to Foxhound + `vmem_align4`, though minor rendering artifacts remain and are queued for future updates (`v3.1` / `v4`).
-- **Skipped Ray Tracing & Heavy Passes:** Real RT lighting is off (`VICTORY_HW_RT=0`; `VICTORY_LEAVE_OUT` skips the decal heap defragmentation and heat-haze passes), relying on `VICTORY_AMBIENT` fallback lighting.
-- **Untranslated Shaders:** A subset of console shaders still fails translation cleanly at load time (`VICTORY_HOST_WAVE=32` runs NVIDIA Wave32).
+- **Remaining Graphical Bugs:** Visuals and lighting are substantially improved in `v3.1`, though minor upstream bugs remain (`b8f3f7979d6bbc50` compute shader still dropped on Wave32; black beach sand upstream).
+- **Skipped Ray Tracing & Heavy Passes:** Real RT lighting is off (`VICTORY_HW_RT=0`, `VICTORY_BVH_MISS=1`; `VICTORY_LEAVE_OUT` skips the decal heap defragmentation and heat-haze passes), relying on `VICTORY_AMBIENT` fallback lighting.
+- **Untranslated Shaders:** Only 1 runtime compute shader (`b8f3f7979d6bbc50`) failed Wave32 lowering in deck testing (`VICTORY_HOST_WAVE=32`).
 - **Experimental Scope:** Primarily tested through menus, prologue, and the opening boat drive; extended open-world missions remain WIP.
 
 ---

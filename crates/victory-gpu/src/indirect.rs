@@ -135,10 +135,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // through the garbage beside it read past every buffer.)
         if (g.x > 65535u) {
             g = uint3(0, 0, 0);
+        } else {
+            g = uint3(g.x, 1u, 1u);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
+        cost = g.x * 128u;
         groups = g;
     }
     costs[gi] = cost;
