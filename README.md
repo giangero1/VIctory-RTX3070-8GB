@@ -51,7 +51,7 @@ Built on `v3.1` (`a0f6abf6`), bringing `VIctory-NVIDIA`'s remaining shader, ligh
 2. **Cube-Array Slice & Face Decoding (`emit/lower/cube_array.rs`, `emit/lower.rs`, `emit/host.rs`):** Infers `TextureCubeArray` sites, unpacks `8 * slice + face` (`face & 7`, `face >> 3`) with RDNA2 face clamping, and scales `image_get_resinfo` cube counts cleanly.
 3. **NaN-Safe Compose & Pixel HDR Range Clamp (`compose.rs`, `emit/lower.rs`):** Enables `VICTORY_COMPOSE_NAN` and `VICTORY_HDR_CLAMP` (`[-65024, 65024]`) to prevent NaN/`+Inf` overflow black specks and blobs in tonemapped targets.
 4. **1D, 3D & Cube Neutral Stand-Ins + Deferred Flip Pinning (`descriptor/host.rs`, `draw.rs`):** Enables `VICTORY_NEUTRAL_ALL_KINDS` so unuploaded 1D/3D/Cube/CubeArray textures show `0x80` gray stand-ins instead of `0` black nulls, and pins deferred descriptor flips (`prepare_texture_slot`) to the uploaded view key.
-5. **Sunlit Outdoor Lighting & Sharpness Defaults (`scripts/rtx3070.ps1`):** Defaults to **`-Dlss quality`** (`0.6667x` internal sharpness matching `v2`) and pairs `VICTORY_BVH_MISS=1` (prevents purple foliage corruption) with **`VICTORY_SHADOW_RAYS_LIT=1`** (stops `CS_RaytraceShadows` from forcing sunlit outdoors into permanent shadow occlusion).
+5. **Sunlit Outdoor Lighting & 8 GB Performance Defaults (`scripts/rtx3070.ps1`):** Defaults to **`-Dlss performance`** (`0.50x` for maximum 8 GB FPS headroom, pass `-Dlss quality` for `v2` sharpness) and pairs `VICTORY_BVH_MISS=1` (prevents purple foliage corruption) with **`VICTORY_SHADOW_RAYS_LIT=1`** (stops `CS_RaytraceShadows` from forcing sunlit outdoors into permanent shadow occlusion).
 
 ---
 
@@ -110,9 +110,9 @@ Built on `v3` (`7055988d`), keeping all `v3` frame-pacing and 8 GB VRAM wins int
    ```powershell
    .\scripts\rtx3070.ps1 -Mode Prewarm
    ```
-3. **Play (`Series S`, DLSS Quality, uncapped `-Fps 0`):**
+3. **Play (`Series S`, DLSS Performance, uncapped `-Fps 0`):**
    ```powershell
-   .\scripts\rtx3070.ps1 -Mode Play -Fps 0 -Dlss quality
+   .\scripts\rtx3070.ps1 -Mode Play -Fps 0 -Dlss performance
    ```
 
 *(Optional diagnostics: set `$env:VICTORY_STALL_MS = '140'` before launching if you want frame-stall thread stack dumps in logs.)*

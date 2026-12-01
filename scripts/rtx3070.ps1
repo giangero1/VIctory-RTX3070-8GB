@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Play', 'Prewarm', 'PrewarmAll')][string]$Mode,
     # 0 = uncapped (no 30 fps title limiter); pass e.g. 60 or 30 to cap.
     [ValidateRange(0, 999)][int]$Fps = 0,
-    [ValidateSet('performance', 'balanced', 'quality')][string]$Dlss = 'quality',
+    [ValidateSet('performance', 'balanced', 'quality')][string]$Dlss = 'performance',
     [switch]$DryRun
 )
 
