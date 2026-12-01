@@ -2371,6 +2371,20 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
+/// Credit reusable space below budget (`VICTORY_ROOM_BY_BLOCKS=0`: raw room).
+/// Once DXGI reports the card at its limit, eviction needs to recover actual
+/// residency, which requires an entire heap to go back to the driver.
+#[cfg(windows)]
+fn eviction_room(budget: u64, used: u64) -> u64 {
+    if !crate::toggled!("VICTORY_ROOM_BY_BLOCKS") {
+        return crate::pool::texture_room();
+    }
+    if budget != 0 && used >= budget {
+        return 0;
+    }
+    crate::pool::texture_room_reusable()
+}
+
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
@@ -2398,7 +2412,7 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            let used = used.saturating_sub(eviction_room(budget, used))
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
             crate::host::vram_keep_below(budget, used, room_line(budget))
@@ -2533,7 +2547,7 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     if budget == 0 {
         return;
     }
-    let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+    let used = used.saturating_sub(eviction_room(budget, used)) + crate::shadow::card_room_kept() + targets_room_kept();
     let room = back_room(room_line(budget), used);
     if room == 0 {
         return;

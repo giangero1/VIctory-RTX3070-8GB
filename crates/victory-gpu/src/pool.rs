@@ -472,6 +472,18 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// Free ranges worth crediting during eviction, excluding holes in sparse
+    /// blocks (`> 50%` free and not empty) so `let_go_idle` drains them.
+    fn reusable_free(&self) -> u64 {
+        let size = self.size();
+        self.blocks
+            .iter()
+            .flatten()
+            .filter(|b| b.free.whole(size) || b.free.1 <= size / 2)
+            .map(|b| b.free.1)
+            .sum()
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -496,6 +508,12 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// pieces are not counted: they are free only once each has rested ([`REST`]),
 /// and crediting them as room let the queue fill the card past its budget
 /// while the holes they left could not be taken yet.
+/// Free space in texture blocks worth crediting during eviction (empty blocks
+/// and blocks at least half full, excluding fragmented holes in sparse blocks).
+pub(crate) fn texture_room_reusable() -> u64 {
+    lock(&TEXTURES).reusable_free()
+}
+
 pub(crate) fn texture_room() -> u64 {
     let pool = lock(&TEXTURES);
     (pool.blocks() as u64 * texture_block())
@@ -1148,6 +1166,23 @@ mod tests {
         let (reused, _, _) = pool.take(BLOCK / 2, 1, REST, || None).unwrap();
         assert_eq!(reused, piece);
         assert!(pool.reclaim(REST, 0, true).is_empty());
+    }
+
+    #[test]
+    fn sparse_heap_holes_stop_counting_after_the_piece_rests() {
+        let mut pool = Pool::new(2, BLOCK);
+        let (live, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
+        let (retired, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(2)).unwrap();
+        assert_eq!(live.block, retired.block);
+        assert_eq!(pool.reusable_free(), BLOCK / 2);
+        pool.give(retired, 0);
+        pool.reclaim(REST - 1, 2, false);
+        assert_eq!(pool.reusable_free(), BLOCK / 2);
+        pool.reclaim(REST, 2, false);
+        assert_eq!(pool.reusable_free(), 0);
+        pool.give(live, REST);
+        pool.reclaim(2 * REST, 2, false);
+        assert_eq!(pool.reusable_free(), BLOCK);
     }
 
     #[test]
