@@ -23,7 +23,7 @@ An experimental, community-tuned compatibility layer for **NVIDIA GeForce RTX 30
 
 *Cell Window (`v3.4`): **`26 FPS`** (`39.1 ms`, `4,028 draws`) — ![Prison Window v3.4](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-window-v3.4-26fps.jpg)*
 
-*Archived baselines on [`screenshots`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/tag/screenshots): **`v1`** ([Cell `11.3 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-11fps.jpg), [Hallway `14.2 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hallway-14fps.jpg)) and **`v3`** ([Window `26 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-window-v3.jpg), [Cell `25 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v3.jpg), [Hall `29 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hall-v3.jpg), [Boat `26 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v3.jpg)).*
+*Archived `v3` shots on [`screenshots`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/tag/screenshots): [Window `26 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-window-v3.jpg) · [Cell `25 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v3.jpg) · [Hall `29 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hall-v3.jpg) · [Boat `26 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v3.jpg).*
 
 ---
 
