@@ -13,16 +13,17 @@ An experimental, community-tuned compatibility layer for **NVIDIA GeForce RTX 30
 
 ---
 
-## Screenshots Comparison (`v3` vs `v3.4` on RTX 3070 8 GB, FrameGen OFF)
+## Screenshots Comparison (`v2` vs `v3.4` on RTX 3070 8 GB, FrameGen OFF)
 
-| Scene | `v3` (`foxhound` `593067c8`) | `v3.4` (`foxhound v0.8.3` + `Mandy` + `Leila` + `xmem`) |
+| Scene | `v2` (`trustno1`, DLSS Quality) | `v3.4` (`foxhound v0.8.3` + `Mandy` + `Leila` + `xmem`, DLSS Perf) |
 | --- | :---: | :---: |
-| **Prison Window** | **`26 FPS`** (`38.6 ms`, `4,259 draws`)<br>![Prison Window v3](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-window-v3.jpg) | **`26 FPS`** (`39.1 ms`, `4,028 draws`) — cleaner hair & bloom<br>![Prison Window v3.4](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-window-v3.4-26fps.jpg) |
-| **Prison Cell (`Hold LT`)** | **`25 FPS`** (`40.4 ms`, `5,041 draws`)<br>![Prison Cell v3](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v3.jpg) | **`22 FPS`** (`45.7 ms`, `5,263 draws`) — cleaner shadows/skin, `Game:Pad 4` active<br>![Prison Cell v3.4](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v3.4-22fps.jpg) |
-| **Prison Hallway** | **`29 FPS`** (`34.5 ms`, `3,216 draws`)<br>![Prison Hall v3](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hall-v3.jpg) | **`29 FPS`** (`34.8 ms`, `3,208 draws`) — ceiling lights & cleaner surfaces<br>![Prison Hall v3.4](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hall-v3.4-29fps.jpg) |
-| **Open-Water Boat** | **`24–26 FPS`** (`39.1 ms` shot, `3,862 draws`)<br>![Open Water Boat v3](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v3.jpg) | **`22–25 FPS`** (`23 FPS` / `42.6 ms` shot, `3,575 draws`, `0` >100 ms)<br>![Open Water Boat v3.4](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v3.4-23fps.jpg) |
+| **Prison Cell (`Hold LT`)** | **`22.8 FPS`** (`43.9 ms`, `5,899 draws`)<br>![Prison Cell v2](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v2-22fps.jpg) | **`22 FPS`** (`45.7 ms`, `5,263 draws`) — cleaner shadows/skin, `Game:Pad 4` active<br>![Prison Cell v3.4](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v3.4-22fps.jpg) |
+| **Prison Gate / Hallway** | **`26.5 FPS`** (`37.2 ms`, `3,147 draws`)<br>![Prison Gate v2](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-gate-v2-26fps.jpg) | **`29 FPS`** (`34.8 ms`, `3,208 draws`) — ceiling lights & sharper hallway<br>![Prison Hall v3.4](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hall-v3.4-29fps.jpg) |
+| **Open-Water Boat** | **`21.6 FPS`** (`46.3 ms`, `4,174 draws`)<br>![Open Water Boat v2](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v2-21fps.jpg) | **`22–25 FPS`** (`23 FPS` / `42.6 ms` shot, `3,575 draws`, `0` >100 ms)<br>![Open Water Boat v3.4](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v3.4-23fps.jpg) |
 
-*Archived `v2` (`trustno1`) shots remain on the [`screenshots` release](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/tag/screenshots) ([Cell `22.8 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v2-22fps.jpg), [Gate `26.5 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-gate-v2-26fps.jpg), [Boat `21.6 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v2-21fps.jpg)).*
+*Cell Window view (`v3.4`): **`26 FPS`** (`39.1 ms`, `4,028 draws`) — ![Prison Window v3.4](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-window-v3.4-26fps.jpg)*
+
+*Earlier milestones on [`screenshots` release](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/tag/screenshots): **`v1`** ([Cell `11.3 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-11fps.jpg), [Hallway `14.2 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hallway-14fps.jpg)) and **`v3`** ([Window `26 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-window-v3.jpg), [Cell `25 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v3.jpg), [Hall `29 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hall-v3.jpg), [Boat `26 FPS`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v3.jpg)).*
 
 ---
 
