@@ -1,6 +1,12 @@
 # foxhound (`VIctory-RTX3070-8GB v3.4` on `v0.8.3`)
 
-> **RTX 3070 8 GB Edition (`v3.4`):** Rebased onto upstream `readmet3xt-lab/foxhound` `v0.8.3` (`4caeda24`), carrying forward `v3.1`/`v3.2` Wave64 folding, Wave-Wide Fallback, Cube-Array decoding, `vmem_align4`, HDR clamp, compose NaN guard, non-blocking HID/XInput rumble, texture-only residency waits, `v3.3` additions (Foxhound `#367` native SSE4a stub patching, `Mandy #2893` LDS-tiled ambient gather, `Mandy #2929` 95% VRAM allocation guard & 64 MiB NVIDIA compiler stack, `Mandy #2847` world-gated D3D12 background shader throttling, `Mandy #2688` double-buffered Wave64 loop exchange banks, `Mandy #2862`/`#2861`/`#2860` shader compiler fixes, `VIctory-xmem` `VICTORY_QUAD_GUARD`, and external `VICTORY_TITLE_PROFILE_DIR` support), plus `v3.4` (`Leila` `0025` lit interior mirrors, `0021`/`0023` reflection/ambient depth state & miss-layer cleanup, `0022` 8 GB neutral texture slot fallback, `0012` gentle Windows RAM trim, and opt-in `0016`–`0019` F4 mod menu + JSON story saves). Launch via `.\scripts\rtx3070.ps1 -Mode Prewarm` then `.\scripts\rtx3070.ps1 -Mode Play` (or `Play-ModMenu.cmd` / `-ModMenu -SaveCapture` for F4 mod menu & JSON saves; defaults to `Series S`, `-Dlss performance`, FrameGen off, `VICTORY_HW_RT=0`).
+> **RTX 3070 8 GB Edition (`v3.4`):** Rebased onto upstream `readmet3xt-lab/foxhound` `v0.8.3` (`4caeda24`), carrying forward `v3.1`/`v3.2` Wave64 folding, Wave-Wide Fallback, Cube-Array decoding, `vmem_align4`, HDR clamp, compose NaN guard, non-blocking HID/XInput rumble, restored read-only `Game:Pad 4` (`0C12:0E15`) support, texture-only residency waits, `v3.3` additions (Foxhound `#367` native SSE4a stub patching, `Mandy #2893` LDS-tiled ambient gather, `Mandy #2929` `StorePipeline` stream guard, `Mandy #2847` world-gated D3D12 background shader throttling, `Mandy #2688` double-buffered Wave64 loop exchange banks, `Mandy #2862`/`#2861`/`#2860` shader compiler fixes, `VIctory-xmem` `VICTORY_QUAD_GUARD`, and external `VICTORY_TITLE_PROFILE_DIR` support), plus `v3.4` (`Leila` `0025` lit interior mirrors, `0021`/`0023` reflection/ambient depth state & miss-layer cleanup, `0022` 8 GB neutral texture slot fallback, `0012` gentle Windows RAM trim, and opt-in `0016`–`0019` F4 mod menu + JSON story saves) with `rtx3070.ps1` pipeline/trimmer stall caps (`VICTORY_PIPELINE_WAIT_ALL=0`, `SCREEN_WAIT_MS=500`, `COMPUTE_WAIT_MS=150`, `TRIM_BELOW_MB=2048`). Launch via `.\scripts\rtx3070.ps1 -Mode Prewarm` (or `Prewarm-All.cmd`) then `.\scripts\rtx3070.ps1 -Mode Play` (or `Play-ModMenu.cmd` for F4 mod menu & JSON saves; defaults to `Series S`, `-Dlss performance`, FrameGen off, `VICTORY_HW_RT=0`).
+>
+> **Verified `v3.4` (`Ryzen 7 5800X3D` / `RTX 3070 8 GB` / `32 GB DDR4`, `Series S` + `DLSS Performance`):**
+> - **Prison Window:** `26 FPS` (`39.1 ms/frame`, `4,028 draws`) — [prison-window-v3.4-26fps.jpg](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-window-v3.4-26fps.jpg)
+> - **Prison Cell:** `22 FPS` (`45.7 ms/frame`, `5,263 draws`) — [prison-cell-v3.4-22fps.jpg](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-cell-v3.4-22fps.jpg)
+> - **Prison Hall:** `29 FPS` (`34.8 ms/frame`, `3,208 draws`) — [prison-hall-v3.4-29fps.jpg](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/prison-hall-v3.4-29fps.jpg)
+> - **Open-Water Boat:** `22–25 FPS` (`23 FPS` / `42.6 ms/frame`, `3,575 draws`, `0` frames `>100 ms`) — [open-water-boat-v3.4-23fps.jpg](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/download/screenshots/open-water-boat-v3.4-23fps.jpg)
 
 foxhound is a compatibility layer that runs Xbox Series (GDK) executables on Windows PCs. It is a fork of an
 open-source layer (see *Credits*). It does not emulate the console's processor: an x64 executable runs on the PC's
@@ -343,6 +349,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_TRIM_BELOW_MB`, `VICTORY_TRIM_GENTLE` | `8192` MiB, on (in the code) | trim the process's Windows working set gently (max 256 MiB per pass) when system free RAM drops below the MiB threshold (`0` disables trimming or switches to hard trim) |
 | `VICTORY_LEILA_MENU` | off (`Play-ModMenu.cmd`) | `1`: enable the opt-in F4 mod menu overlay (god/heal/armour, wanted level, vehicle spawns, time/weather, teleports, FPS line) |
 | `VICTORY_SAVE_CAPTURE` | off (`Play-ModMenu.cmd`) | directory path for portable JSON story-save captures (`run-foxhound\data\saves-json` when `-SaveCapture` is passed) |
+| `VICTORY_PIPELINE_WAIT_ALL`, `VICTORY_SCREEN_WAIT_MS`, `VICTORY_COMPUTE_WAIT_MS` | `0`, `500`, `150` (`rtx3070.ps1`) | cap per-frame synchronous waits for newly encountered graphics/compute pipelines so frame pacing stays smooth without multi-second stalls (`1` / `10000` / `10000` in upstream code) |
 
 ## Building from source
 
@@ -415,6 +422,26 @@ before it is in the projects named here, whose authors wrote most of this code.
   BCPack decoder reads from its table file, which is not part of this repository (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a folder you supply.
 - Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).
+
+### Credits for `v3.3` / `v3.4` (`VIctory-RTX3070-8GB`) Additions
+
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** (`v0.8.3` `4caeda24`): external Title Profile architecture, `PR #420` (`Yoshi-233`, HID slot ownership), `PR #421` & `PR #422` (`retroiffy`, HID draining & ultrawide scene scaling), and **`PR #367`** (`HDFreitas`, in-place SSE4a immediate stub patching).
+- **[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)**:
+  - `PR #2893` (`djrolfes`): LDS-tiled ambient gather compute pass & scoped internal UAV barriers
+  - `PR #2860` (`djrolfes`): preserve `builder_bounds` root header size guard with wide loads
+  - `PR #2861` (`djrolfes`): `Module::bounded()` zero-identity `Add`/`Sub` & budgeted acyclic `Phi`
+  - `PR #2862` (`djrolfes`): cache immediate sampler handles in entry block
+  - `PR #2847` (`TheGeogeo`): world-gated D3D12 background shader compilation (`VICTORY_D3D12_BACKGROUND=world`)
+  - `PR #2688` (`bobcatchris`): fence single-bank fallback under double-buffered loop exchange
+  - `PR #2929` (`Claude`): skip `StorePipeline` for unsupported stream types
+- **`VIctory-xmem`** (`lobo`): `VICTORY_QUAD_GUARD` (`ramc1312`, guards pixel quad reads from inactive lanes).
+- **`Leila` patches** (`tshado` / `tshadofr`):
+  - `0025`: Lit interior mirrors (`mirror.rs`, `ambient::around()`, precompiled `MIRROR` shader in `shader_sources::forms()`)
+  - `0021 & 0023`: Reflection ray-miss cleanup (`VICTORY_RAYMISS_KEEP`) and valid ambient/reflection depth states
+  - `0022`: 8 GB neutral texture slot fallback
+  - `0012`: Gentle Windows working-set trimmer (`VICTORY_TRIM_BELOW_MB`, `VICTORY_TRIM_GENTLE`)
+  - `0016–0019`: Opt-in JSON story saves (`VICTORY_SAVE_CAPTURE`) & F4 Mod Menu (`VICTORY_LEILA_MENU`)
+- **`VIctory-RTX3070-8GB` (`giangero1`)**: Preserved `v3`/`v3.2` Wave64 `lightAtlas` folding, Wave-Wide Fallback (`WIDE_SKIP_DEFAULT`), `cube_array.rs`, `vmem_align4`, HDR/compose NaN guards, shadow-ray lighting (`VICTORY_SHADOW_RAYS_LIT` / `VICTORY_BVH_MISS`), non-blocking `RumbleMailbox` + dedicated HID `write_handle`, restored read-only `Game:Pad 4` (`0C12:0E15`) support, `rtx3070.ps1` pipeline/trimmer stall caps, and `Prewarm` / `DXCache` tooling.
 
 ## What is and is not here
 
