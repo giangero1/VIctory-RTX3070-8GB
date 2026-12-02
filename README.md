@@ -1,6 +1,6 @@
-# foxhound (`VIctory-RTX3070-8GB v3.3` on `v0.8.3`)
+# foxhound (`VIctory-RTX3070-8GB v3.4` on `v0.8.3`)
 
-> **RTX 3070 8 GB Edition (`v3.3`):** Rebased onto upstream `readmet3xt-lab/foxhound` `v0.8.3` (`4caeda24`), carrying forward `v3.1`/`v3.2` Wave64 folding, Wave-Wide Fallback, Cube-Array decoding, `vmem_align4`, HDR clamp, compose NaN guard, non-blocking HID/XInput rumble, texture-only residency waits, and `v3.3` additions (Foxhound `#367` native SSE4a stub patching, `Mandy #2893` LDS-tiled ambient gather, `Mandy #2929` 95% VRAM allocation guard & 64 MiB NVIDIA compiler stack, `Mandy #2847` world-gated D3D12 background shader throttling, `Mandy #2688` double-buffered Wave64 loop exchange banks, `Mandy #2862`/`#2861`/`#2860` shader compiler fixes, and `VIctory-xmem` `VICTORY_QUAD_GUARD`). Launch via `.\scripts\rtx3070.ps1 -Mode Prewarm` then `.\scripts\rtx3070.ps1 -Mode Play` (defaults to `Series S`, `-Dlss performance`, FrameGen off, `VICTORY_HW_RT=0`).
+> **RTX 3070 8 GB Edition (`v3.4`):** Rebased onto upstream `readmet3xt-lab/foxhound` `v0.8.3` (`4caeda24`), carrying forward `v3.1`/`v3.2` Wave64 folding, Wave-Wide Fallback, Cube-Array decoding, `vmem_align4`, HDR clamp, compose NaN guard, non-blocking HID/XInput rumble, texture-only residency waits, `v3.3` additions (Foxhound `#367` native SSE4a stub patching, `Mandy #2893` LDS-tiled ambient gather, `Mandy #2929` 95% VRAM allocation guard & 64 MiB NVIDIA compiler stack, `Mandy #2847` world-gated D3D12 background shader throttling, `Mandy #2688` double-buffered Wave64 loop exchange banks, `Mandy #2862`/`#2861`/`#2860` shader compiler fixes, `VIctory-xmem` `VICTORY_QUAD_GUARD`, and external `VICTORY_TITLE_PROFILE_DIR` support), plus `v3.4` (`Leila` `0025` lit interior mirrors, `0021`/`0023` reflection/ambient depth state & miss-layer cleanup, `0022` 8 GB neutral texture slot fallback, `0012` gentle Windows RAM trim, and opt-in `0016`–`0019` F4 mod menu + JSON story saves). Launch via `.\scripts\rtx3070.ps1 -Mode Prewarm` then `.\scripts\rtx3070.ps1 -Mode Play` (or `Play-ModMenu.cmd` / `-ModMenu -SaveCapture` for F4 mod menu & JSON saves; defaults to `Series S`, `-Dlss performance`, FrameGen off, `VICTORY_HW_RT=0`).
 
 foxhound is a compatibility layer that runs Xbox Series (GDK) executables on Windows PCs. It is a fork of an
 open-source layer (see *Credits*). It does not emulate the console's processor: an x64 executable runs on the PC's
@@ -336,8 +336,13 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_SHAPE_CACHE`, `VICTORY_MAP_ONCE`, `VICTORY_CARD_STEPS_ASIDE` | off | experimental speed-ups, off until measured |
 | `VICTORY_DSTORAGE_SAME` | off | experimental fallback for streamed reads the program asks for again |
 | `VICTORY_RESIDENCY_PRIORITY` | off | memory the card uses every frame marked high priority, on PCs of 24 GB and more |
-| `VICTORY_TITLE_PROFILE_DIR`, `VICTORY_BCPACK_TABLES` | not set | developers: a title profile folder; a BCPack table file |
+| `VICTORY_TITLE_PROFILE_DIR`, `VICTORY_BCPACK_TABLES` | `run-foxhound\profile` (when present) | title profile folder (`profile.toml`) and optional BCPack table file override |
 | `VICTORY_D3D12_CHECK` | on | `0`: no Windows 10 Direct3D 12 question (see *Troubleshooting*, Linux) |
+| `VICTORY_MIRROR_AMBIENT` | on (in the code) | light interior mirror surfaces from the ambient estimate instead of leaving them unlit (`0`: off) |
+| `VICTORY_RAYMISS_KEEP` | off | `1`: keep reflection ray-miss dispatches on opaque/alpha layers instead of skipping them |
+| `VICTORY_TRIM_BELOW_MB`, `VICTORY_TRIM_GENTLE` | `8192` MiB, on (in the code) | trim the process's Windows working set gently (max 256 MiB per pass) when system free RAM drops below the MiB threshold (`0` disables trimming or switches to hard trim) |
+| `VICTORY_LEILA_MENU` | off (`Play-ModMenu.cmd`) | `1`: enable the opt-in F4 mod menu overlay (god/heal/armour, wanted level, vehicle spawns, time/weather, teleports, FPS line) |
+| `VICTORY_SAVE_CAPTURE` | off (`Play-ModMenu.cmd`) | directory path for portable JSON story-save captures (`run-foxhound\data\saves-json` when `-SaveCapture` is passed) |
 
 ## Building from source
 
