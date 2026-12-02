@@ -2181,13 +2181,37 @@ extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAWS_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    let draws = DRAWS.load(Relaxed);
+    (draws.wrapping_sub(DRAWS_TAKEN.swap(draws, Relaxed)), DISPATCHES.swap(0, Relaxed))
+}
+
+/// Draws recorded since the start ([`crate::driver_background`] counts the
+/// world by them).
+#[cfg(windows)]
+pub(crate) fn draws_so_far() -> u64 {
+    DRAWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(test, windows))]
+mod draw_count_tests {
+    #[test]
+    fn taking_the_counts_leaves_the_total_running() {
+        let before = super::draws_so_far();
+        let _ = super::take_counts();
+        for _ in 0..3 {
+            super::count_draw();
+        }
+        let (taken, _) = super::take_counts();
+        assert!(taken >= 3, "the draws since the last take: {taken}");
+        assert!(super::draws_so_far() >= before + 3, "taking the counts does not reset the total");
+    }
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when

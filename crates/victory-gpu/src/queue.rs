@@ -944,7 +944,6 @@ pub(crate) fn presents_so_far() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-#[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -987,6 +986,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    crate::stall::on_present(crate::draw::drawn());
     #[cfg(windows)]
     crate::streamline::title_presents(frame);
     if frame.is_power_of_two() {

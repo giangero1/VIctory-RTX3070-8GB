@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -121,6 +121,103 @@ trait Source: Send {
     /// lacks focus.
     fn mouse(&mut self, _c: &Controls) -> Mouse {
         Mouse::default()
+    }
+    /// Non-blocking rumble mailbox for live runs (`None` in synchronous tests).
+    fn rumble_mailbox(&self) -> Option<Arc<RumbleMailbox>> {
+        None
+    }
+    /// Called at the end of each `Hub::poll` to publish slot/HID state.
+    fn sync_rumble(&mut self) {}
+}
+
+#[cfg(windows)]
+type RumbleSlotTarget = Option<Arc<hid::devices::RumbleTarget>>;
+#[cfg(not(windows))]
+type RumbleSlotTarget = Option<()>;
+
+#[derive(Default)]
+struct RumbleMailboxInner {
+    connected: [bool; PADS],
+    hid: [RumbleSlotTarget; PADS],
+    xinput_pending: [Option<(u16, u16)>; PADS],
+    xinput_last: [Option<(u16, u16)>; PADS],
+}
+
+/// Asynchronous rumble fan-out so `SetRumbleState` on title threads never
+/// blocks behind `Hub::source` polling, `SetupDiGetClassDevsW`, `XInput`, or HID I/O.
+struct RumbleMailbox {
+    inner: Mutex<RumbleMailboxInner>,
+    #[cfg(windows)]
+    wake: Condvar,
+}
+
+impl RumbleMailbox {
+    #[cfg(windows)]
+    fn new(dispatch_xinput: fn(usize, u16, u16)) -> Arc<Self> {
+        let mailbox = Arc::new(Self {
+            inner: Mutex::new(RumbleMailboxInner::default()),
+            wake: Condvar::new(),
+        });
+        let worker = Arc::clone(&mailbox);
+        let _ = std::thread::Builder::new().name("gameinput-rumble".into()).spawn(move || {
+            let mut guard = lock(&worker.inner);
+            loop {
+                let mut next = None;
+                for slot in 0..PADS {
+                    if let Some(speeds) = guard.xinput_pending[slot].take() {
+                        next = Some((slot, speeds));
+                        break;
+                    }
+                }
+                let Some((slot, (low, high))) = next else {
+                    guard = worker.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                drop(guard);
+                dispatch_xinput(slot, low, high);
+                guard = lock(&worker.inner);
+            }
+        });
+        mailbox
+    }
+
+    fn enqueue(&self, one_pad: bool, index: usize, low: u16, high: u16) {
+        let mut hid_pushes: [RumbleSlotTarget; PADS] = Default::default();
+        let mut notify_xinput = false;
+        {
+            let mut inner = lock(&self.inner);
+            let range = if one_pad { 0..PADS } else { index..index + 1 };
+            for slot in range {
+                if slot >= PADS {
+                    continue;
+                }
+                if one_pad && !inner.connected[slot] {
+                    continue;
+                }
+                if let Some(target) = &inner.hid[slot] {
+                    hid_pushes[slot] = Some(Arc::clone(target));
+                    continue;
+                }
+                let speeds = (low, high);
+                if inner.xinput_last[slot] != Some(speeds) {
+                    inner.xinput_last[slot] = Some(speeds);
+                    inner.xinput_pending[slot] = Some(speeds);
+                    notify_xinput = true;
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let (l, r) = ((low >> 8) as u8, (high >> 8) as u8);
+            for target in hid_pushes.into_iter().flatten() {
+                target.push(l, r);
+            }
+            if notify_xinput {
+                self.wake.notify_one();
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (hid_pushes, notify_xinput);
     }
 }
 
@@ -571,6 +668,8 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
+    /// Asynchronous rumble dispatcher for live runs (`None` in synchronous tests).
+    rumble: Option<Arc<RumbleMailbox>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
     state: Mutex<State>,
@@ -597,6 +696,7 @@ fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        let rumble = source.rumble_mailbox();
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -604,6 +704,7 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
+            rumble,
             one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -646,7 +747,9 @@ impl Hub {
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse(&c))
+            let res = (pads, source.keys(), source.mouse(&c));
+            source.sync_rumble();
+            res
         };
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys, &mouse, &c);
         self.deliver(events);
@@ -1177,6 +1280,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    if let Some(mailbox) = &device.hub().rumble {
+        mailbox.enqueue(one_pad, device.index, speed(low), speed(high));
+        return;
+    }
     let mut source = lock(&device.hub().source);
     if one_pad {
         // The one pad is every host pad.
@@ -1389,6 +1496,15 @@ mod host {
         }
     }
 
+    fn xinput_rumble(slot: usize, low: u16, high: u16) {
+        let speeds = XINPUT_VIBRATION {
+            wLeftMotorSpeed: low,
+            wRightMotorSpeed: high,
+        };
+        // SAFETY: a valid vibration; an empty slot just fails.
+        unsafe { XInputSetState(slot as u32, &speeds) };
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         /// Slots last reported empty by XInput and the deadline to probe them again.
@@ -1397,6 +1513,10 @@ mod host {
         mouse: (f32, f32, Option<Instant>),
         /// Sony pads on raw HID, in the slots XInput leaves free.
         hid: hid::devices::Pads,
+        /// Whether each host slot reported connected on the last poll.
+        connected: [bool; PADS],
+        /// Non-blocking rumble dispatcher initialized for live hubs.
+        rumble: std::sync::OnceLock<super::Arc<super::RumbleMailbox>>,
     }
 
     impl Host {
@@ -1421,18 +1541,24 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            self.connected[slot] = false;
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return self.hid_pad(slot);
+                let pad = self.hid_pad(slot);
+                self.connected[slot] = pad.is_some();
+                return pad;
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return self.hid_pad(slot);
+                let pad = self.hid_pad(slot);
+                self.connected[slot] = pad.is_some();
+                return pad;
             }
             if self.empty_until[slot].take().is_some() {
                 self.hid.release_slot(slot);
             }
+            self.connected[slot] = true;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
@@ -1505,12 +1631,22 @@ mod host {
                 self.hid.rumble(slot, (low >> 8) as u8, (high >> 8) as u8);
                 return;
             }
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
+            xinput_rumble(slot, low, high);
+        }
+
+        fn rumble_mailbox(&self) -> Option<super::Arc<super::RumbleMailbox>> {
+            Some(super::Arc::clone(
+                self.rumble.get_or_init(|| super::RumbleMailbox::new(xinput_rumble)),
+            ))
+        }
+
+        fn sync_rumble(&mut self) {
+            let Some(mailbox) = self.rumble.get() else { return };
+            let mut inner = super::lock(&mailbox.inner);
+            for slot in 0..PADS {
+                inner.connected[slot] = self.connected[slot];
+                inner.hid[slot] = self.hid.rumble_target(slot);
+            }
         }
     }
 
@@ -2131,5 +2267,33 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rumble_mailbox_dispatches_xinput_off_caller_thread() {
+        use std::sync::OnceLock;
+        static SEEN: OnceLock<Mutex<Vec<(usize, u16, u16)>>> = OnceLock::new();
+        fn record_xinput(slot: usize, low: u16, high: u16) {
+            SEEN.get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap()
+                .push((slot, low, high));
+        }
+        let mailbox = RumbleMailbox::new(record_xinput);
+        {
+            let mut inner = lock(&mailbox.inner);
+            inner.connected[1] = true;
+        }
+        mailbox.enqueue(true, FALLBACK, 0x1234, 0x5678);
+        // Duplicate speeds must be suppressed.
+        mailbox.enqueue(true, FALLBACK, 0x1234, 0x5678);
+        for _ in 0..50 {
+            if !SEEN.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*SEEN.get().unwrap().lock().unwrap(), [(1, 0x1234, 0x5678)]);
     }
 }

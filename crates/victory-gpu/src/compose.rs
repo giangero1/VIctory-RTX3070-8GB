@@ -41,8 +41,20 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
+/// Whether the composer's clamp keeps a NaN from coming out black
+/// (`VICTORY_COMPOSE_NAN=0`: plain `saturate`, as before).
+fn clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPOSE_NAN").is_none_or(|v| v != "0"))
+}
+
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
-    crate::host::compile(SOURCE, entry, target)
+    if clean() {
+        crate::host::compile(SOURCE, entry, target)
+    } else {
+        let source = format!("#define CLEAN 0\n{SOURCE}");
+        crate::host::compile(&source, entry, target)
+    }
 }
 
 impl Composer {

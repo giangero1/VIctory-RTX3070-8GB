@@ -145,6 +145,16 @@ pub(in crate::emit) fn structures_built() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_BVH_MISS=1`: non-occlusion rays miss every node while [`structures_built`] is off
+/// (`OCCLUSION` shadow rays still answer occluded). Part of the translation: the shader cache
+/// keys on it.
+fn bvh_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") && !structures_built()
+    })
+}
+
 /// The pointer a box of a shadow program gives as its one child while the structures are not
 /// built ([`OCCLUSION`]): a triangle (kind 0) one node past the structure's start, and not 0,
 /// which the title's walk takes for "no hit".
@@ -208,7 +218,7 @@ impl<'a> Lower<'a> {
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+                regs.extend((0..dwords).map(|k| reg + u16::from(k)));
             }
         }
         if regs.len() != if wide { 12 } else { 11 } {
@@ -294,7 +304,19 @@ impl<'a> Lower<'a> {
             for k in 0..4 {
                 let leaf = self.s.m.select(c, is_triangle, triangle[k], miss[k]);
                 let r = self.s.m.select(c, is_box, boxes[k], leaf);
-                self.write(inst, Reg::V(dst + k as u8), r, guard);
+                self.write(inst, Reg::V(dst + k as u16), r, guard);
+            }
+            return Ok(());
+        }
+        if bvh_miss() {
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u16), r, guard);
             }
             return Ok(());
         }
@@ -389,7 +411,7 @@ impl<'a> Lower<'a> {
         }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
-            self.write(inst, Reg::V(dst + k as u8), r, guard);
+            self.write(inst, Reg::V(dst + k as u16), r, guard);
         }
         Ok(())
     }

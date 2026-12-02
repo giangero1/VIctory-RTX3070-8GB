@@ -38,6 +38,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod driver_background;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
@@ -93,6 +95,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod stall;
+#[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
 mod tilepool;
@@ -119,6 +123,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use stall::set_title_range;
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]

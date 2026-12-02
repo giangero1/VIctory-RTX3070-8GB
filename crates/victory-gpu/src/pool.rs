@@ -90,19 +90,47 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static TEXTURE_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+
+/// Last known VRAM budget and use from [`room`], in bytes; zero before the first call.
+static VRAM_BUDGET: AtomicU64 = AtomicU64::new(0);
+static VRAM_USED: AtomicU64 = AtomicU64::new(0);
+
+fn pressure_spares(memory: Option<[u64; 4]>, fallback: usize, critical: bool) -> usize {
+    if critical {
+        return 0;
+    }
+    match memory {
+        Some([budget, used, ..]) if budget != 0 && u128::from(used) * 100 >= u128::from(budget) * 90 => 0,
+        _ => fallback,
+    }
+}
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    if let Some([budget, used, ..]) = memory {
+        VRAM_BUDGET.store(budget, Ordering::Relaxed);
+        VRAM_USED.store(used, Ordering::Relaxed);
+    }
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
+    let critical = crate::residency::critical_commit();
+    let texture_limit = pressure_spares(memory, limit, critical);
+    TEXTURE_SPARES.store(texture_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        let released = pool.reclaim(tick, texture_limit, true);
+        let bytes = released.len() as u64 * pool.size();
+        drop(pool);
+        drop(released);
+        if texture_limit == 0 && bytes != 0 {
+            tracing::info!(released_mib = bytes >> 20, "texture pool released whole heaps under pressure");
+        }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -479,12 +507,19 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        let limit = if self.block_size == 0 {
+            TEXTURE_SPARES.load(Ordering::Relaxed)
+        } else {
+            SPARES.load(Ordering::Relaxed)
+        };
+        let released = self.reclaim(now, limit, false);
+        drop(released);
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
         let block_size = self.size();
         let mut any = false;
+        let mut released = Vec::new();
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
         {
@@ -504,7 +539,9 @@ impl<B: Clone> Pool<B> {
                 if block.as_ref().is_some_and(|b| b.free.whole(block_size)) {
                     spare += 1;
                     if spare > most {
-                        *block = None;
+                        if let Some(old) = block.take() {
+                            released.push(old.memory);
+                        }
                         if self.block_size == 0 {
                             ARRIVALS[2].fetch_add(1, Ordering::Relaxed);
                         }
@@ -512,6 +549,7 @@ impl<B: Clone> Pool<B> {
                 }
             }
         }
+        released
     }
 
     fn blocks(&self) -> usize {
@@ -546,6 +584,46 @@ pub(crate) fn texture_room() -> u64 {
     (pool.blocks() as u64 * texture_block())
         .saturating_sub(HELD.load(Ordering::Relaxed))
         .saturating_sub(pool.resting_bytes)
+}
+
+/// Free bytes inside partially used texture blocks plus the spare empty blocks
+/// that are intentionally kept, excluding empty blocks eligible for immediate release.
+pub(crate) fn texture_room_reusable() -> u64 {
+    let pool = lock(&TEXTURES);
+    let block_size = pool.size();
+    let keep = TEXTURE_SPARES.load(Ordering::Relaxed).min(pool.most);
+    let mut empty_kept = 0usize;
+    let mut reusable = 0u64;
+    for block in pool.blocks.iter().flatten() {
+        if block.free.whole(block_size) {
+            if empty_kept < keep {
+                empty_kept += 1;
+                reusable = reusable.saturating_add(block.free.1);
+            }
+        } else {
+            reusable = reusable.saturating_add(block.free.1);
+        }
+    }
+    reusable.saturating_sub(pool.resting_bytes)
+}
+
+/// True when adding one more [`texture_block`] of VRAM would push the card's
+/// use past the guard threshold (`VICTORY_VRAM_GUARD_PCT`, 80–99; default 95).
+fn vram_block_refused(block_size: u64) -> bool {
+    let budget = VRAM_BUDGET.load(Ordering::Relaxed);
+    if budget == 0 {
+        return false;
+    }
+    let used = VRAM_USED.load(Ordering::Relaxed);
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let pct = *PCT.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_GUARD_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(95)
+            .clamp(80, 99)
+    });
+    used.saturating_add(block_size) > budget / 100 * pct
 }
 
 /// For the frame-rate line: the texture blocks in the card's memory and what
@@ -1009,6 +1087,9 @@ unsafe fn texture_in_with(
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(pool).take_with(info.SizeInBytes, info.Alignment.max(1), now(), ripe, pack_fullest, grow, || {
         if pc && crate::residency::upload_refused() {
+            return None;
+        }
+        if !pc && vram_block_refused(block_size) {
             return None;
         }
         let desc = D3D12_HEAP_DESC {

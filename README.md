@@ -1,4 +1,6 @@
-# foxhound
+# foxhound (`VIctory-RTX3070-8GB v3.3` on `v0.8.3`)
+
+> **RTX 3070 8 GB Edition (`v3.3`):** Rebased onto upstream `readmet3xt-lab/foxhound` `v0.8.3` (`4caeda24`), carrying forward `v3.1`/`v3.2` Wave64 folding, Wave-Wide Fallback, Cube-Array decoding, `vmem_align4`, HDR clamp, compose NaN guard, non-blocking HID/XInput rumble, texture-only residency waits, and `v3.3` additions (Foxhound `#367` native SSE4a stub patching, `Mandy #2893` LDS-tiled ambient gather, `Mandy #2929` 95% VRAM allocation guard & 64 MiB NVIDIA compiler stack, `Mandy #2847` world-gated D3D12 background shader throttling, `Mandy #2688` double-buffered Wave64 loop exchange banks, `Mandy #2862`/`#2861`/`#2860` shader compiler fixes, and `VIctory-xmem` `VICTORY_QUAD_GUARD`). Launch via `.\scripts\rtx3070.ps1 -Mode Prewarm` then `.\scripts\rtx3070.ps1 -Mode Play` (defaults to `Series S`, `-Dlss performance`, FrameGen off, `VICTORY_HW_RT=0`).
 
 foxhound is a compatibility layer that runs Xbox Series (GDK) executables on Windows PCs. It is a fork of an
 open-source layer (see *Credits*). It does not emulate the console's processor: an x64 executable runs on the PC's

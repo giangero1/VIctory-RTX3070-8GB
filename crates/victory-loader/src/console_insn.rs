@@ -142,8 +142,110 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
-static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// Whether immediate-form SSE4a `insertq` and `extrq` instructions (AMD-only, absent on Intel
+/// CPUs) are replaced on first fault by a jump to a register- and flag-preserving stub
+/// ([`sse4a_stub`]). On by default; `VICTORY_PATCH_SSE4A=0` emulates each time, as before.
+fn patches_sse4a() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_SSE4A").is_none_or(|v| v != "0"))
+}
+
+/// `movq gpr, xmm` (to_gpr = true) or `movq xmm, gpr` (to_gpr = false; zeroes high 64 bits).
+fn movq_xmm(gpr: u8, xmm: u8, to_gpr: bool) -> [u8; 5] {
+    let rex = 0x48 | ((xmm >> 3) << 2) | (gpr >> 3);
+    let op = if to_gpr { 0x7e } else { 0x6e };
+    let modrm = 0xc0 | ((xmm & 7) << 3) | (gpr & 7);
+    [0x66, rex, 0x0f, op, modrm]
+}
+
+/// Native stub for immediate-form SSE4a `extrq` / `insertq`, preserving all GPRs, other XMMs,
+/// and `RFLAGS`, and zeroing the destination XMM's high quadword (matching emulation / Zen 5).
+fn sse4a_stub(at: usize, insn_len: usize, stub: usize, op: FieldOp, xmm: u8, len: u8, idx: u8) -> Option<Vec<u8>> {
+    let mut code = Vec::with_capacity(64);
+    let len_bits = match len & 63 {
+        0 => 64u32,
+        n => n as u32,
+    };
+    let idx_bits = idx & 63;
+    match op {
+        FieldOp::Extract => {
+            let mask = if len_bits >= 64 { u64::MAX } else { (1u64 << len_bits) - 1 };
+            code.extend([0x9c, 0x50, 0x51]); // pushfq; push rax; push rcx
+            code.extend(movq_xmm(0, xmm & 15, true)); // movq rax, xmm(dst)
+            if idx_bits > 0 {
+                code.extend([0x48, 0xc1, 0xe8, idx_bits]); // shr rax, idx_bits
+            }
+            if mask != u64::MAX {
+                code.extend([0x48, 0xb9]); // movabs rcx, mask
+                code.extend(mask.to_le_bytes());
+                code.extend([0x48, 0x21, 0xc8]); // and rax, rcx
+            }
+            code.extend(movq_xmm(0, xmm & 15, false)); // movq xmm(dst), rax
+            code.extend([0x59, 0x58, 0x9d]); // pop rcx; pop rax; popfq
+        }
+        FieldOp::Insert { from } => {
+            let ones = if len_bits >= 64 { u64::MAX } else { (1u64 << len_bits) - 1 };
+            let mask = ones.checked_shl(u32::from(idx_bits)).unwrap_or(0);
+            code.extend([0x9c, 0x50, 0x51, 0x52]); // pushfq; push rax; push rcx; push rdx
+            code.extend(movq_xmm(0, xmm & 15, true)); // movq rax, xmm(dst)
+            code.extend(movq_xmm(1, from & 15, true)); // movq rcx, xmm(src)
+            code.extend([0x48, 0xba]); // movabs rdx, !mask
+            code.extend((!mask).to_le_bytes());
+            code.extend([0x48, 0x21, 0xd0]); // and rax, rdx
+            code.extend([0x48, 0xba]); // movabs rdx, ones
+            code.extend(ones.to_le_bytes());
+            code.extend([0x48, 0x21, 0xd1]); // and rcx, rdx
+            if idx_bits > 0 {
+                code.extend([0x48, 0xc1, 0xe1, idx_bits]); // shl rcx, idx_bits
+            }
+            code.extend([0x48, 0x09, 0xc8]); // or rax, rcx
+            code.extend(movq_xmm(0, xmm & 15, false)); // movq xmm(dst), rax
+            code.extend([0x5a, 0x59, 0x58, 0x9d]); // pop rdx; pop rcx; pop rax; popfq
+        }
+    }
+    let end = stub + code.len();
+    code.extend(jump(end, at + insn_len)?);
+    Some(code)
+}
+
+/// Replaces an immediate-form SSE4a instruction at `at` (`len >= 5`) with a `jmp rel32` to a
+/// native stub, leaving the trailing `len - 5` bytes unreachable.
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped, and `code` holds the faulting instruction.
+unsafe fn patch_sse4a(at: usize, code: &[u8], op: FieldOp, xmm: u8, len: u8, idx: u8) -> bool {
+    if code.len() < 5 || (at & 15) + 5 > 16 {
+        return false;
+    }
+    let was = [code[0], code[1], code[2], code[3], code[4]];
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = match stubs.iter_mut().find(|(place, used)| {
+        *used + 128 <= STUBS_LEN && jump(at, *place + *used).is_some()
+    }) {
+        Some(p) => p,
+        None => {
+            let Some(place) = near(at) else { return false };
+            stubs.push((place, 0));
+            stubs.last_mut().unwrap()
+        }
+    };
+    let stub = pool.0 + pool.1;
+    let (Some(body), Some(jmp)) = (sse4a_stub(at, code.len(), stub, op, xmm, len, idx), jump(at, stub)) else {
+        return false;
+    };
+    if pool.1 + body.len() > STUBS_LEN {
+        return false;
+    }
+    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        pool.1 += body.len().next_multiple_of(16);
+        patch(at, was, jmp)
+    }
+}
+
+/// Room for stubs near the title's code: `(base, bytes_used)` per allocated page.
+static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 pub(crate) const STUBS_LEN: usize = 64 << 10;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
@@ -169,13 +271,18 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
         return false;
     };
     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    if stubs.is_none() {
-        *stubs = near(at).map(|place| (place, 0));
-    }
-    let Some((place, used)) = stubs.as_mut() else {
-        return false;
+    let pool = match stubs.iter_mut().find(|(place, used)| {
+        *used + 128 <= STUBS_LEN && jump(at, *place + *used).is_some()
+    }) {
+        Some(p) => p,
+        None => {
+            let Some(place) = near(at) else { return false };
+            stubs.push((place, 0));
+            stubs.last_mut().unwrap()
+        }
     };
-    let stub = *place + *used;
+    let (place, used) = (pool.0, &mut pool.1);
+    let stub = place + *used;
     let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
         return false;
     };
@@ -668,7 +775,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             let cpu = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() };
             set_register(ctx, reg, u64::from(cpu));
         }
-        Insn::Sse4a { op, xmm, field } => bit_field(ctx, op, xmm, field),
+        Insn::Sse4a { op, xmm, field } => {
+            if let Field::Imm { len: flen, idx } = field
+                && patches_sse4a()
+                // SAFETY: the title's code, where the instruction just faulted.
+                && unsafe { patch_sse4a(rip, &code[..len], op, xmm, flen, idx) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
+            bit_field(ctx, op, xmm, field);
+        }
     }
     ctx.Rip += len as u64;
     CONTINUE_EXECUTION
@@ -1060,5 +1177,56 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    #[test]
+    fn sse4a_immediate_becomes_native_stub() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        let cases: [(&[u8], u64, u64, u64, u64); 3] = [
+            (&[0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10], 0x1122_3344_5566_7788, 0xDEAD_BEEF_CAFE_BABE, 0xABCD_EF01_2345_9876, decode::insertq(0x1122_3344_5566_7788, 0xABCD_EF01_2345_9876, 16, 16)),
+            (&[0xF2, 0x0F, 0x78, 0xC1, 0x04, 0x3C], 0x0123_4567_89AB_CDEF, 0xFFFF_FFFF_FFFF_FFFF, 0x0000_0000_0000_01FF, decode::insertq(0x0123_4567_89AB_CDEF, 0x1FF, 4, 60)),
+            (&[0x66, 0x0F, 0x78, 0xC0, 0x08, 0x10], 0x1234_5678_9ABC_DEF0, 0xDEAD_BEEF_CAFE_BABE, 0, decode::extrq(0x1234_5678_9ABC_DEF0, 8, 16)),
+        ];
+        for (insn, dst_lo, dst_hi, src_lo, want_lo) in cases {
+            // SAFETY: executable page allocated and freed inside this test.
+            unsafe {
+                let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                assert_ne!(page, 0);
+                let mut head: Vec<u8> = vec![
+                    0xF3, 0x0F, 0x6F, 0x01,
+                    0x66, 0x48, 0x0F, 0x6E, 0xCA,
+                    0xF9,
+                ];
+                head.resize(16, 0x90);
+                let mut code = head;
+                code.extend_from_slice(insn);
+                code.extend_from_slice(&[
+                    0x0F, 0x92, 0xC0,
+                    0x0F, 0xB6, 0xC0,
+                    0xF3, 0x0F, 0x7F, 0x01,
+                    0xC3,
+                ]);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+                let mut context: CONTEXT = std::mem::zeroed();
+                context.Rip = (page + 16) as u64;
+                context.Anonymous.FltSave.XmmRegisters[0].Low = dst_lo;
+                context.Anonymous.FltSave.XmmRegisters[0].High = dst_hi as i64;
+                context.Anonymous.FltSave.XmmRegisters[1].Low = src_lo;
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                assert_eq!(context.Rip, (page + 16 + insn.len()) as u64);
+                assert_eq!(context.Anonymous.FltSave.XmmRegisters[0].Low, want_lo);
+                assert_eq!(context.Anonymous.FltSave.XmmRegisters[0].High, 0);
+                if patches_sse4a() {
+                    assert_eq!(*((page + 16) as *const u8), 0xe9, "patched to jmp rel32");
+                    let mut buf = [dst_lo, dst_hi];
+                    let run: extern "system" fn(*mut [u64; 2], u64) -> u64 = std::mem::transmute(page);
+                    let cf = run(&mut buf, src_lo);
+                    assert_eq!(cf, 1, "RFLAGS carry flag must be preserved");
+                    assert_eq!(buf[0], want_lo, "low quadword matches emulation");
+                    assert_eq!(buf[1], 0, "high quadword zeroed");
+                }
+                VirtualFree(page as *mut _, 0, MEM_RELEASE);
+            }
+        }
     }
 }

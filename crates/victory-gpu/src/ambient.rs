@@ -476,9 +476,20 @@ fn floor_line(stats: usize) {
     }
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-    // SAFETY: an open list; the barrier names no resource.
+fn uav_barrier(list: &ID3D12GraphicsCommandList, resource: Option<&ID3D12Resource>) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed until ResourceBarrier returns; never released by the barrier.
+                pResource: resource.map_or(std::mem::ManuallyDrop::new(None), |r| unsafe {
+                    std::mem::transmute_copy(r)
+                }),
+            }),
+        },
+        ..Default::default()
+    };
+    // SAFETY: an open list; any named resource remains live through the call.
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
@@ -803,7 +814,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        if role != Role::Resolve {
+            uav_barrier(l, None);
+        }
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
@@ -817,12 +830,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
         };
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
+                uav_barrier(l, Some(&pass.cells));
                 run(&pass.mean, 1, 1, 1);
+                uav_barrier(l, Some(&pass.cells));
                 KEPT.store(true, Ordering::Relaxed);
                 if floor > 0.0
                     && let Some((_, Some(data))) = pass.stats
@@ -830,15 +844,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     floor_line(data);
                 }
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                uav_barrier(l, None);
+            }
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    uav_barrier(l, Some(&pass.cells));
+                    run(&pass.gather, 20, 12, 1);
                 }
+                uav_barrier(l, None);
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                uav_barrier(l, None);
                 if u64::from(views.depth_size[0]) * u64::from(views.depth_size[1]) * 4 <= DEPTH_BYTES {
                     run(&pass.keep_depth, views.depth_size[0].div_ceil(8), views.depth_size[1].div_ceil(8), 1);
+                    uav_barrier(l, None);
                     DEPTH_KEPT.store(size_word, Ordering::Relaxed);
                     DEPTH_KEPT_IN.store(frame, Ordering::Relaxed);
                 }
@@ -847,8 +868,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                uav_barrier(l, Some(&pass.cells));
+                run(&pass.gather, 20, 12, 1);
+                uav_barrier(l, None);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                uav_barrier(l, None);
             }
         }
     }
@@ -981,5 +1005,90 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    /// A single lit cell in the final tile reaches every point, including the
+    /// two live rows in the last group (`90 % 8 == 2`). Unwritten points retain NaNs.
+    #[test]
+    fn gather_dispatches_the_partial_group() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+
+        let Some(host) = host() else {
+            return;
+        };
+        let pass = make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        let (upload, data) = host.upload_buffer(CELL_BYTES + POINT_BYTES).expect("upload");
+        let back = host.read_back_buffer(POINT_BYTES).expect("readback");
+        let list = host.new_list().expect("list");
+        // SAFETY: the upload mapping has CELL_BYTES + POINT_BYTES bytes.
+        unsafe {
+            std::ptr::write_bytes(data, 0, CELL_BYTES as usize);
+            std::ptr::write_bytes(data.add(CELL_BYTES as usize), 0xff, POINT_BYTES as usize);
+            let light = data.add(((CELLS - 1) * 16) as usize).cast::<f32>();
+            light.write_unaligned(0.25);
+            light.add(1).write_unaligned(0.5);
+            light.add(2).write_unaligned(1.0);
+            data.add(((2 * CELLS) * 16 + 12) as usize).cast::<f32>().write_unaligned(4096.0);
+
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("descriptor heap");
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            };
+            // A null texture SRV supplies zero depth at every sample.
+            host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv), heap.GetCPUDescriptorHandleForHeapStart());
+            let l = &list.list;
+            l.ResourceBarrier(&[
+                crate::host::transition(&pass.cells, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                crate::host::transition(&pass.points, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            l.CopyBufferRegion(&pass.cells, 0, &upload, 0, CELL_BYTES);
+            l.CopyBufferRegion(&pass.points, 0, &upload, CELL_BYTES, POINT_BYTES);
+            l.ResourceBarrier(&[
+                crate::host::transition(&pass.cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                crate::host::transition(&pass.points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+            l.SetDescriptorHeaps(&[Some(heap.clone())]);
+            l.SetComputeRootSignature(&pass.root);
+            let mut words = [0u32; 16];
+            words[4] = 0.1f32.to_bits();
+            words[5] = 0.45f32.to_bits();
+            words[6] = 160;
+            words[7] = 90;
+            l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+            l.SetPipelineState(&pass.gather);
+            l.Dispatch(20, 12, 1);
+            l.ResourceBarrier(&[crate::host::transition(&pass.points, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyBufferRegion(&back, 0, &pass.points, 0, POINT_BYTES);
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().expect("gather execution");
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("map points");
+            let points = std::slice::from_raw_parts(mapped.cast::<f32>(), (POINT_BYTES / 4) as usize);
+            for (point, values) in points.chunks_exact(12).enumerate() {
+                for (channel, expected) in [0.25f32, 0.5, 1.0].into_iter().enumerate() {
+                    let value = &values[channel * 4..channel * 4 + 4];
+                    assert!(value[..3].iter().all(|v| v.is_finite() && v.abs() < 1e-5), "point {point}, channel {channel}: {value:?}");
+                    assert!((value[3] - expected).abs() < 1e-5, "point {point}, channel {channel}: {value:?}");
+                }
+            }
+            back.Unmap(0, None);
+        }
     }
 }

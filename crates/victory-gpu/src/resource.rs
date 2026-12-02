@@ -2418,7 +2418,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            let credited = used.saturating_sub(eviction_room(budget, used)) + crate::shadow::card_room_kept() + targets_room_kept()
                 < room_line(budget);
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
@@ -2454,6 +2454,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+#[cfg(windows)]
+fn eviction_room(budget: u64, used: u64) -> u64 {
+    if !crate::toggled!("VICTORY_ROOM_BY_BLOCKS") {
+        return crate::pool::texture_room();
+    }
+    if budget != 0 && used >= budget {
+        return 0;
+    }
+    crate::pool::texture_room_reusable()
 }
 
 /// Whether `VICTORY_ROOM_REAL` is enabled (on by default; `=0` disables it).
@@ -2991,7 +3002,7 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => sweep_budget(
             budget,
             used,
-            crate::pool::texture_room(),
+            eviction_room(budget, used),
             crate::shadow::card_room_kept() + targets_room_kept(),
             room_line(budget),
             room_real(),
@@ -3162,7 +3173,7 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     if budget == 0 {
         return;
     }
-    let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+    let credited = used.saturating_sub(eviction_room(budget, used)) + crate::shadow::card_room_kept() + targets_room_kept();
     let room = back_room_with_real(room_line(budget), credited, budget, used, room_real());
     if room == 0 {
         return;

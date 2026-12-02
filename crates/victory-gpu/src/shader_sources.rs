@@ -20,6 +20,19 @@ V vs(uint id : SV_VertexID) {
     return v;
 }
 [RootSignature(RS)]
+#ifndef CLEAN
+#define CLEAN 1
+#endif
+float clean1(float x) {
+#if CLEAN
+    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : saturate(x);
+#else
+    return saturate(x);
+#endif
+}
+float3 clean(float3 x) {
+    return float3(clean1(x.r), clean1(x.g), clean1(x.b));
+}
 float4 ps(V v) : SV_Target {
     float2 uv = v.uv;
     if (fitted != 0) {
@@ -31,7 +44,7 @@ float4 ps(V v) : SV_Target {
     // (Blended over itself the picture came out rgb * (2 - alpha): up to
     // twice as bright where the title leaves its alpha below one.)
     float4 o = single != 0 ? float4(0, 0, 0, 0) : over.SampleLevel(smooth_, uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 "#;
 
@@ -157,28 +170,43 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 tile_pos[64];
+groupshared float3 tile_light[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
-    float r2 = 0.25 + 0.0025 * p.z * p.z;
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint lid : SV_GroupIndex) {
+    bool active = at.x < PX && at.y < PY;
+    float3 p = 0;
+    float r2 = 0;
+    if (active) {
+        float2 size = float2(width, height);
+        p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+        r2 = 0.25 + 0.0025 * p.z * p.z;
+    }
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64) {
+        uint idx = base + lid;
+        tile_pos[lid] = cells[CELLS + 1 + idx];
+        tile_light[lid] = cells[idx].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (active) for (uint j = 0; j < 64; j++) {
+            float4 c = tile_pos[j];
+            float3 L = tile_light[j];
+            float3 d = c.xyz - p;
+            float dd = dot(d, d);
+            float w = c.w / (dd + r2);
+            float3 dir = d / sqrt(dd + 0.25 * r2);
+            whole += w;
+            toward += w * dir;
+            light += w * L;
+            red += w * L.r * dir;
+            green += w * L.g * dir;
+            blue += w * L.b * dir;
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!active) return;
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;

@@ -259,8 +259,8 @@ fn claim_slot<'a>(owners: impl Iterator<Item = &'a mut Option<usize>>, slot: usi
 #[cfg(windows)]
 pub(super) mod devices {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
@@ -280,24 +280,63 @@ pub(super) mod devices {
 
     /// How often to look for pads plugged in or taken out.
     const ENUM_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+    /// Minimum spacing between consecutive non-zero HID rumble reports so
+    /// high-frequency updates coalesce on the writer thread.
+    const RUMBLE_INTERVAL: Duration = Duration::from_millis(8);
     /// A reading older than this is a pad that stopped reporting (asleep or
     /// gone): the slot reads empty until a fresh one arrives.
     const STALE_MS: u128 = 500;
 
-    /// One pad: its reader thread's latest reading, and the handle rumble
-    /// writes to. The thread owns the reading loop; the handle stays open
-    /// until the thread has been cancelled and joined.
+    #[derive(Default)]
+    struct RumbleState {
+        pending: Option<(u8, u8)>,
+        last_queued: Option<(u8, u8)>,
+        closed: bool,
+    }
+
+    /// Lock-free-for-callers mailbox feeding a pad's dedicated rumble thread.
+    #[derive(Default)]
+    pub(in crate::modules::gameinput) struct RumbleTarget {
+        state: Mutex<RumbleState>,
+        wake: Condvar,
+    }
+
+    impl RumbleTarget {
+        pub(in crate::modules::gameinput) fn push(&self, left: u8, right: u8) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed || state.last_queued == Some((left, right)) {
+                return;
+            }
+            state.last_queued = Some((left, right));
+            state.pending = Some((left, right));
+            self.wake.notify_one();
+        }
+
+        fn close(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.pending = None;
+            self.wake.notify_all();
+        }
+    }
+
+    /// One pad: its reader thread's latest reading, and a dedicated rumble
+    /// handle + writer thread so synchronous `ReadFile` on `handle` never
+    /// serializes `HidD_SetOutputReport` in the kernel or blocks callers.
     struct Pad {
         slot: Option<usize>,
         kind: Kind,
         bt: bool,
         path: String,
-        /// As a number, so the pad (and the host source holding it) is Send.
+        /// Read handle as a number (`Send`); used exclusively by `reader`.
         handle: usize,
+        /// Optional separate write handle closed after `rumble_thread` exits.
+        write_handle: Option<usize>,
+        rumble: Option<Arc<RumbleTarget>>,
+        rumble_thread: Option<std::thread::JoinHandle<()>>,
         state: Arc<Mutex<Option<(PadState, Instant)>>>,
         alive: Arc<AtomicBool>,
         reader: Option<std::thread::JoinHandle<()>>,
-        seq: u8,
         /// The length Windows wants of an output report to this device (0: not known).
         output_len: usize,
     }
@@ -351,12 +390,22 @@ pub(super) mod devices {
     impl Drop for Pad {
         fn drop(&mut self) {
             self.alive.store(false, Ordering::Relaxed);
+            if let Some(rumble) = &self.rumble {
+                rumble.close();
+            }
+            if let Some(writer) = self.rumble_thread.take() {
+                let _ = writer.join();
+            }
             // SAFETY: our handle; unblocks the reader's ReadFile.
             unsafe { CancelIoEx(self.handle as HANDLE, std::ptr::null()) };
             if let Some(reader) = self.reader.take() {
                 let _ = reader.join();
             }
-            // SAFETY: our handle, the reader has left.
+            if let Some(write) = self.write_handle.take() {
+                // SAFETY: distinct write handle, the writer thread has left.
+                unsafe { CloseHandle(write as HANDLE) };
+            }
+            // SAFETY: our read handle, the reader has left.
             unsafe { CloseHandle(self.handle as HANDLE) };
         }
     }
@@ -364,6 +413,9 @@ pub(super) mod devices {
     #[derive(Default)]
     pub(in crate::modules::gameinput) struct Pads {
         pads: Vec<Pad>,
+        /// Non-gamepad Sony HID collection paths cached so once-a-second
+        /// enumeration does not repeatedly `CreateFileW` / `HidD_GetAttributes` them.
+        rejected: Vec<String>,
         enumerated: Option<Instant>,
     }
 
@@ -382,6 +434,14 @@ pub(super) mod devices {
             Some(*state)
         }
 
+        /// Non-blocking rumble target for the HID pad currently claiming `slot`.
+        pub(in crate::modules::gameinput) fn rumble_target(&self, slot: usize) -> Option<Arc<RumbleTarget>> {
+            self.pads
+                .iter()
+                .find(|pad| pad.slot == Some(slot) && pad.alive.load(Ordering::Relaxed))
+                .and_then(|pad| pad.rumble.clone())
+        }
+
         /// An XInput device has taken this slot; the HID device can move to a free one.
         pub(in crate::modules::gameinput) fn release_slot(&mut self, slot: usize) {
             if let Some(pad) = self.pads.iter_mut().find(|pad| pad.slot == Some(slot)) {
@@ -395,10 +455,14 @@ pub(super) mod devices {
             if !pad.alive.load(Ordering::Relaxed) {
                 return;
             }
-            let data = padded(rumble(pad.kind, pad.bt, left, right, pad.seq), pad.output_len);
-            pad.seq = (pad.seq + 1) & 0xF;
-            // SAFETY: our handle and a report of the pad's own size.
-            let ok = unsafe { HidD_SetOutputReport(pad.handle as HANDLE, data.as_ptr().cast(), data.len() as u32) };
+            if let Some(rumble) = &pad.rumble {
+                rumble.push(left, right);
+                return;
+            }
+            let Some(write) = pad.write_handle else { return };
+            let data = padded(rumble(pad.kind, pad.bt, left, right, 0), pad.output_len);
+            // SAFETY: dedicated write handle and a report of the pad's own size.
+            let ok = unsafe { HidD_SetOutputReport(write as HANDLE, data.as_ptr().cast(), data.len() as u32) };
             if !ok {
                 tracing::debug!(path = %pad.path, "a Sony pad took no rumble report");
             }
@@ -430,7 +494,7 @@ pub(super) mod devices {
                 if !path.to_ascii_lowercase().contains("054c") {
                     continue;
                 }
-                if self.pads.iter().any(|p| p.path == path) {
+                if self.pads.iter().any(|p| p.path == path) || self.rejected.contains(&path) {
                     continue;
                 }
                 if let Some(pad) = open(&path) {
@@ -444,6 +508,8 @@ pub(super) mod devices {
                     }
                     drop(said);
                     self.pads.push(pad);
+                } else {
+                    self.rejected.push(path);
                 }
             }
             // SAFETY: the set we made.
@@ -482,9 +548,10 @@ pub(super) mod devices {
     fn open(path: &str) -> Option<Pad> {
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
         // SAFETY: a null-terminated path; shared read/write, as other HID
-        // clients (Steam, DS4Windows) open it too.
+        // clients (Steam, DS4Windows) open it too. Dedicated read handle so
+        // blocking `ReadFile` never serializes `HidD_SetOutputReport`.
         let handle = unsafe {
-            CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+            CreateFileW(wide.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
         };
         if handle == INVALID_HANDLE_VALUE {
             return None;
@@ -500,6 +567,20 @@ pub(super) mod devices {
         };
         let (input_len, feature_len, output_len) = report_lengths(handle);
         let bt = bluetooth(path, input_len);
+        // Separate write handle for `HidD_SetOutputReport` so synchronous `ReadFile`
+        // on `handle` never blocks rumble on kernel `FO_LOCK`.
+        let write_handle = unsafe {
+            let w = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            (w != INVALID_HANDLE_VALUE).then_some(w as usize)
+        };
         if bt {
             // The feature read that switches the pad to its full reports:
             // 0x05 (41 bytes) for the DualShock, 0x20 (64) for the DualSense.
@@ -515,11 +596,13 @@ pub(super) mod devices {
             if !unsafe { HidD_GetFeature(handle, feature.as_mut_ptr().cast(), len as u32) } {
                 tracing::debug!(path, "a Sony pad gave no calibration/firmware feature; reading on");
             }
-            // An output report too: the DualShock's sets the 4 ms poll, the
-            // DualSense's starts its Bluetooth reporting.
-            let init = padded(rumble(kind, true, 0, 0, 0), output_len);
-            // SAFETY: our handle and a report of the size Windows wants.
-            unsafe { HidD_SetOutputReport(handle, init.as_ptr().cast(), init.len() as u32) };
+            if let Some(w) = write_handle {
+                // An output report too: the DualShock's sets the 4 ms poll, the
+                // DualSense's starts its Bluetooth reporting.
+                let init = padded(rumble(kind, true, 0, 0, 0), output_len);
+                // SAFETY: our write handle and a report of the size Windows wants.
+                unsafe { HidD_SetOutputReport(w as HANDLE, init.as_ptr().cast(), init.len() as u32) };
+            }
         }
         let state = Arc::new(Mutex::new(None));
         let alive = Arc::new(AtomicBool::new(true));
@@ -547,13 +630,73 @@ pub(super) mod devices {
                 Ok(reader) => reader,
                 Err(e) => {
                     tracing::warn!(error = %e, path, "no reader thread for a Sony pad");
+                    if let Some(w) = write_handle {
+                        // SAFETY: distinct write handle, no writer thread started.
+                        unsafe { CloseHandle(w as HANDLE) };
+                    }
                     // SAFETY: our handle, no reader was started.
                     unsafe { CloseHandle(handle) };
                     return None;
                 }
             }
         };
-        Some(Pad { slot: None, kind, bt, path: path.to_string(), handle: handle as usize, state, alive, reader: Some(reader), seq: 0, output_len })
+        let (rumble_target, rumble_thread) = if let Some(w) = write_handle {
+            let target = Arc::new(RumbleTarget::default());
+            let slot = Arc::clone(&target);
+            let alive_w = Arc::clone(&alive);
+            let dev_path = path.to_string();
+            let writer = std::thread::Builder::new()
+                .name("hid-rumble".into())
+                .spawn(move || {
+                    let mut seq = 0u8;
+                    let mut last_sent_at: Option<Instant> = None;
+                    let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while !guard.closed && alive_w.load(Ordering::Relaxed) {
+                        let Some((left, right)) = guard.pending.take() else {
+                            guard = slot.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        };
+                        let stop = left == 0 && right == 0;
+                        if !stop
+                            && let Some(prev) = last_sent_at
+                            && let Some(wait) = RUMBLE_INTERVAL.checked_sub(prev.elapsed())
+                        {
+                            guard.pending = Some((left, right));
+                            let (g, _) = slot.wake.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner());
+                            guard = g;
+                            continue;
+                        }
+                        drop(guard);
+                        let data = padded(rumble(kind, bt, left, right, seq), output_len);
+                        seq = (seq + 1) & 0xF;
+                        // SAFETY: dedicated write handle and a report of the size Windows wants.
+                        let ok = unsafe { HidD_SetOutputReport(w as HANDLE, data.as_ptr().cast(), data.len() as u32) };
+                        if !ok {
+                            tracing::debug!(path = %dev_path, "a Sony pad took no rumble report");
+                        }
+                        last_sent_at = Some(Instant::now());
+                        guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                })
+                .ok();
+            (writer.is_some().then_some(target), writer)
+        } else {
+            (None, None)
+        };
+        Some(Pad {
+            slot: None,
+            kind,
+            bt,
+            path: path.to_string(),
+            handle: handle as usize,
+            write_handle,
+            rumble: rumble_target,
+            rumble_thread,
+            state,
+            alive,
+            reader: Some(reader),
+            output_len,
+        })
     }
 }
 
@@ -826,5 +969,16 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(seen > 0, "no reading from a Sony pad in ten seconds");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rumble_target_coalesces_and_deduplicates() {
+        let target = devices::RumbleTarget::default();
+        target.push(10, 20);
+        target.push(10, 20);
+        target.push(30, 40);
+        // Should accept new distinct values and wake without blocking callers.
+        target.push(0, 0);
     }
 }

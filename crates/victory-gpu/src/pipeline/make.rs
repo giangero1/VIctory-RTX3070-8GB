@@ -632,6 +632,21 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+/// Stack size for each pipeline worker thread (`VICTORY_PIPELINE_STACK_MIB`, 2–256, default 64).
+/// `nvgpucomp64.dll` recurses deeply enough on large shaders to overflow the OS default 2 MiB stack
+/// on Ampere/Wave32 cards.
+fn nvidia_compiler_stack() -> usize {
+    static STACK: OnceLock<usize> = OnceLock::new();
+    *STACK.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_STACK_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .clamp(2, 256)
+            << 20
+    })
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -650,6 +665,7 @@ fn workers() -> bool {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                .stack_size(nvidia_compiler_stack())
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself

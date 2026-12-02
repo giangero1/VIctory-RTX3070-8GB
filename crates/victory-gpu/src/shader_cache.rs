@@ -82,9 +82,17 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
+            "VICTORY_WAVE_WIDE_FALLBACK",
+            "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            "VICTORY_WAVE_FOLDED",
+            "VICTORY_WAVE_FOLDED_ONLY",
+            "VICTORY_WAVE_FOLDED_SKIP",
+            "VICTORY_HDR_CLAMP",
+            "VICTORY_VMEM_ALIGN4",
+            "VICTORY_QUAD_GUARD",
             "VICTORY_F16_NEAREST",
             "VICTORY_FILTER_3D",
             "VICTORY_HELPER_OWN",
@@ -94,6 +102,7 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_MISS",
             // Whether shadow rays answer as occluded while no structures are built, and whether
             // they are built.
             "VICTORY_SHADOW_RAYS_LIT",
@@ -209,8 +218,12 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         }
     };
     let translate = |c: &[u8]| {
-        let emit = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
-        if unbounded(c) { victory_shader::emit::with_lds_unbounded(emit) } else { emit() }
+        let hash = blake3::hash(c).to_hex();
+        let run = || {
+            let emit = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
+            if unbounded(c) { victory_shader::emit::with_lds_unbounded(emit) } else { emit() }
+        };
+        victory_shader::emit::with_program(&hash[..16], run)
     };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
