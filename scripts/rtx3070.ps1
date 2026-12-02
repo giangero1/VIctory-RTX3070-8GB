@@ -20,6 +20,7 @@ $cache = Join-Path $runtime 'cache'
 $data = Join-Path $runtime 'data'
 $streamline = Join-Path $runtime 'nvidia-sdk\Streamline\bin\x64'
 $fidelity = Join-Path $runtime 'amd-sdk\FidelityFX\bin'
+$profileDir = Join-Path $runtime 'profile'
 $config = Join-Path $runtime 'victory.toml'
 
 $required = @(
@@ -90,6 +91,9 @@ $overrides = @{
     VICTORY_PIPELINE_WAIT_MS = '500'
     VICTORY_SCREEN_WAIT_MS = '10000'
     VICTORY_STALL_MS = '0'
+}
+if (Test-Path -LiteralPath (Join-Path $profileDir 'profile.toml') -PathType Leaf) {
+    $overrides.VICTORY_TITLE_PROFILE_DIR = $profileDir
 }
 $launcherFps = if ($Fps -eq 0) {
     $overrides.VICTORY_TITLE_FPS = '0'
