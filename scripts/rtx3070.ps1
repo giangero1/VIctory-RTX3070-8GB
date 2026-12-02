@@ -91,8 +91,11 @@ $overrides = @{
     VICTORY_WINDOW_KB = '1024'
     VICTORY_WINDOW_TAILS = '1'
     VICTORY_PIPELINE_WORKERS = '8'
-    VICTORY_PIPELINE_WAIT_MS = '500'
-    VICTORY_SCREEN_WAIT_MS = '10000'
+    VICTORY_PIPELINE_WAIT_MS = '100'
+    VICTORY_PIPELINE_WAIT_ALL = '0'
+    VICTORY_SCREEN_WAIT_MS = '500'
+    VICTORY_COMPUTE_WAIT_MS = '150'
+    VICTORY_TRIM_BELOW_MB = '2048'
     VICTORY_STALL_MS = '0'
 }
 if (Test-Path -LiteralPath (Join-Path $profileDir 'profile.toml') -PathType Leaf) {

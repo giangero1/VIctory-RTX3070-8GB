@@ -1,4 +1,4 @@
-//! Sony pads (DualShock 4, DualSense, DualSense Edge) over raw HID, for
+//! Sony pads and the wired Game:Pad 4 over raw HID, for
 //! titles whose gamepads come from XInput only. The report layouts, button
 //! bits, hat values and the Bluetooth CRC follow the Linux kernel's
 //! `hid-playstation` driver (GPL-2.0, as this repository's licence allows
@@ -21,15 +21,13 @@ pub(super) enum Kind {
     DualSense,
 }
 
-/// The pads we know, by their USB ids (Sony `0x054c`): DualShock 4 v1
-/// (`0x05c4`) and v2 (`0x09cc`), DualSense (`0x0ce6`) and Edge (`0x0df2`).
+/// The pads we know by USB ID: DualShock 4 v1 (`0x054c:0x05c4`) and v2
+/// (`0x054c:0x09cc`), wired Game:Pad 4 (`0x0c12:0x0e15`, DualShock 4 layout),
+/// DualSense (`0x054c:0x0ce6`) and Edge (`0x054c:0x0df2`).
 pub(super) fn kind(vid: u16, pid: u16) -> Option<Kind> {
-    if vid != 0x054c {
-        return None;
-    }
-    match pid {
-        0x05c4 | 0x09cc => Some(Kind::Ds4),
-        0x0ce6 | 0x0df2 => Some(Kind::DualSense),
+    match (vid, pid) {
+        (0x054c, 0x05c4 | 0x09cc) | (0x0c12, 0x0e15) => Some(Kind::Ds4),
+        (0x054c, 0x0ce6 | 0x0df2) => Some(Kind::DualSense),
         _ => None,
     }
 }
@@ -267,8 +265,9 @@ pub(super) mod devices {
         SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
     };
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-        GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetAttributes,
-        HidD_GetFeature, HidD_GetPreparsedData, HidD_SetOutputReport, HidP_GetCaps,
+        GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HID_USAGE_GENERIC_GAMEPAD,
+        HID_USAGE_PAGE_GENERIC, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetPreparsedData,
+        HidD_SetOutputReport, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -341,31 +340,40 @@ pub(super) mod devices {
         output_len: usize,
     }
 
-    /// The lengths Windows gives this device's input, feature and output
-    /// reports (its top-level collection's), 0 for one that could not be
-    /// read. Over Bluetooth they are longer than the pad's own reports (547
-    /// bytes for a DualShock 4), and Windows refuses a read into a shorter
-    /// buffer: with a fixed 128-byte buffer the reader left at its first read
-    /// and the pad was found anew every second without giving a reading.
-    fn report_lengths(handle: HANDLE) -> (usize, usize, usize) {
+    fn caps_of(handle: HANDLE) -> Option<HIDP_CAPS> {
         let mut data = 0;
         // SAFETY: our open handle and a writable out value.
         if !unsafe { HidD_GetPreparsedData(handle, &mut data) } {
-            return (0, 0, 0);
+            return None;
         }
         let mut caps = HIDP_CAPS::default();
         // SAFETY: the data obtained above, released after its last use.
         let status = unsafe { HidP_GetCaps(data, &mut caps) };
         // SAFETY: the data HidD_GetPreparsedData gave, not used after this.
         unsafe { HidD_FreePreparsedData(data) };
-        if status != HIDP_STATUS_SUCCESS {
-            return (0, 0, 0);
-        }
-        (
-            usize::from(caps.InputReportByteLength),
-            usize::from(caps.FeatureReportByteLength),
-            usize::from(caps.OutputReportByteLength),
-        )
+        (status == HIDP_STATUS_SUCCESS).then_some(caps)
+    }
+
+    /// The Game:Pad 4 also exposes a vendor-defined collection with the
+    /// same USB IDs. Only the standard gamepad collection supplies controls.
+    fn is_gamepad_collection(caps: Option<&HIDP_CAPS>) -> bool {
+        caps.is_some_and(|c| c.UsagePage == HID_USAGE_PAGE_GENERIC && c.Usage == HID_USAGE_GENERIC_GAMEPAD)
+    }
+
+    /// The lengths Windows gives this device's input, feature and output
+    /// reports (its top-level collection's), 0 for one that could not be
+    /// read. Over Bluetooth they are longer than the pad's own reports (547
+    /// bytes for a DualShock 4), and Windows refuses a read into a shorter
+    /// buffer: with a fixed 128-byte buffer the reader left at its first read
+    /// and the pad was found anew every second without giving a reading.
+    fn report_lengths(caps: Option<&HIDP_CAPS>) -> (usize, usize, usize) {
+        caps.map_or((0, 0, 0), |c| {
+            (
+                usize::from(c.InputReportByteLength),
+                usize::from(c.FeatureReportByteLength),
+                usize::from(c.OutputReportByteLength),
+            )
+        })
     }
 
     /// Whether a pad is connected over Bluetooth: its device path says so
@@ -487,11 +495,13 @@ pub(super) mod devices {
                     break;
                 }
                 let Some(path) = path_of(set, &iface) else { continue };
-                // Sony's vendor id is in the device path (USB `vid_054c`,
-                // Bluetooth `vid&0002054c`): every other HID device (keyboards,
-                // mice, headsets) is passed over without being opened, which
-                // this once-a-second look would otherwise do to each of them.
-                if !path.to_ascii_lowercase().contains("054c") {
+                let id = path.to_ascii_lowercase();
+                let gamepad4 = id.contains("vid_0c12&pid_0e15");
+                // Sony's vendor id (USB `vid_054c`, Bluetooth `vid&0002054c`) and
+                // wired Game:Pad 4 (`vid_0c12&pid_0e15`): every other HID device
+                // (keyboards, mice, headsets) is passed over without being opened,
+                // which this once-a-second look would otherwise do to each of them.
+                if !id.contains("054c") && !gamepad4 {
                     continue;
                 }
                 if self.pads.iter().any(|p| p.path == path) || self.rejected.contains(&path) {
@@ -556,30 +566,41 @@ pub(super) mod devices {
         if handle == INVALID_HANDLE_VALUE {
             return None;
         }
+        let gamepad4 = path.to_ascii_lowercase().contains("vid_0c12&pid_0e15");
+        let caps = caps_of(handle);
         let mut attrs = HIDD_ATTRIBUTES { Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32, ..Default::default() };
         // SAFETY: our handle and a sized attributes block.
         let ok = unsafe { HidD_GetAttributes(handle, &mut attrs) };
-        let kind = ok.then(|| kind(attrs.VendorID, attrs.ProductID)).flatten();
+        let kind = ok
+            .then(|| kind(attrs.VendorID, attrs.ProductID))
+            .flatten()
+            .filter(|_| !gamepad4 || is_gamepad_collection(caps.as_ref()));
         let Some(kind) = kind else {
             // SAFETY: our handle, not a pad we know.
             unsafe { CloseHandle(handle) };
             return None;
         };
-        let (input_len, feature_len, output_len) = report_lengths(handle);
+        let (input_len, feature_len, output_len) = report_lengths(caps.as_ref());
         let bt = bluetooth(path, input_len);
-        // Separate write handle for `HidD_SetOutputReport` so synchronous `ReadFile`
-        // on `handle` never blocks rumble on kernel `FO_LOCK`.
-        let write_handle = unsafe {
-            let w = CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            );
-            (w != INVALID_HANDLE_VALUE).then_some(w as usize)
+        // The Game:Pad 4 uses the Sony input layout; keep it read-only because
+        // its output reports have not been verified. For other pads, open a
+        // separate write handle for `HidD_SetOutputReport` so synchronous
+        // `ReadFile` on `handle` never blocks rumble on kernel `FO_LOCK`.
+        let write_handle = if gamepad4 {
+            None
+        } else {
+            unsafe {
+                let w = CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                (w != INVALID_HANDLE_VALUE).then_some(w as usize)
+            }
         };
         if bt {
             // The feature read that switches the pad to its full reports:
@@ -909,6 +930,8 @@ mod tests {
         assert_eq!(kind(0x054c, 0x09cc), Some(Kind::Ds4));
         assert_eq!(kind(0x054c, 0x0ce6), Some(Kind::DualSense));
         assert_eq!(kind(0x054c, 0x0df2), Some(Kind::DualSense));
+        assert_eq!(kind(0x0c12, 0x0e15), Some(Kind::Ds4)); // wired Game:Pad 4
+        assert_eq!(kind(0x0c12, 0x0e16), None); // do not accept the whole vendor range
         assert_eq!(kind(0x054c, 0x0ba0), None); // the wireless dongle
         assert_eq!(kind(0x045e, 0x028e), None); // an Xbox pad
     }
