@@ -50,7 +50,10 @@ float4 ps(V v) : SV_Target {
 
 /// Moved unchanged from `ambient.rs` (used there under its old name).
 pub(crate) const AMBIENT: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+// The depth range is volatile: the keep and mean programs (Radiance, Air)
+// read no depth, and the table they are given there is the image's, a UAV
+// (D3D12 debug layer message 646 with a static range).
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -1117,6 +1120,46 @@ pub(crate) fn indirect_clamp_source(source: &str, widest: u32, rest: u32, one_di
 #[allow(dead_code)]
 pub(crate) const INDIRECT_WIDEST: [u32; 2] = [65_535, 1 << 20];
 
+/// Mirror view fill pass (`mirror.rs`).
+pub(crate) const MIRROR: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0)), UAV(u1), UAV(u2)"
+#define CELLS (64 * 36)
+#define PX 160
+cbuffer Set : register(b0) { float level; float decode; float constant; float spare; };
+Texture2D<float4> colour : register(t0);
+RWStructuredBuffer<float4> cells : register(u1);
+RWStructuredBuffer<float4> points : register(u2);
+struct Corner {
+    float4 at : SV_Position;
+    nointerpolation float3 around : AROUND;
+};
+[RootSignature(RS)]
+Corner corner(uint i : SV_VertexID) {
+    Corner c;
+    c.at = float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
+    if (constant > 0.0) {
+        c.around = float3(1.0, 0.98, 0.94) * constant;
+        return c;
+    }
+    float3 sum = 0.0;
+    for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
+        uint at0 = ((y * 10 + 5) * PX + x * 10 + 5) * 3;
+        float3 l = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        sum += any(isnan(l)) || any(isinf(l)) ? 0.0 : max(l, 0.0);
+    }
+    float3 mean = cells[CELLS].rgb;
+    mean = any(isnan(mean)) || any(isinf(mean)) ? 0.0 : max(mean, 0.0);
+    c.around = lerp(sum / 144.0, mean, 0.2) * level;
+    return c;
+}
+[RootSignature(RS)]
+float4 light(Corner at) : SV_Target {
+    float3 c = max(colour.Load(int3(int2(at.at.xy), 0)).rgb, 0.0);
+    if (decode > 0.0) c = pow(c, 2.2);
+    return float4(c * at.around, 0.0);
+}
+"#;
+
 /// Every form the run compiles: the whole source, its entry and its target. A program missing
 /// here is compiled at run time (and said once); the crate's test checks none is missing.
 #[allow(dead_code)]
@@ -1124,6 +1167,8 @@ pub(crate) fn forms() -> Vec<(String, &'static str, &'static str)> {
     let mut out = vec![
         (COMPOSE.to_owned(), "vs", "vs_5_1"),
         (COMPOSE.to_owned(), "ps", "ps_5_1"),
+        (MIRROR.to_owned(), "corner", "vs_5_1"),
+        (MIRROR.to_owned(), "light", "ps_5_1"),
         (HWRT_CLAMP.to_owned(), "clamp", "cs_5_1"),
         (STRETCH.to_owned(), "stretch", "cs_5_1"),
         (AWAKE_COUNT.to_owned(), "main", "cs_5_1"),

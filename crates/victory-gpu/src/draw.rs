@@ -2329,6 +2329,62 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// The draw that makes a mirror view's material mask reads the view's
+    /// colour: the 2D texture of 8 bits a channel among its tables' views.
+    fn mirror_colour(&self, p: &HostPipeline) {
+        for stage in &p.stages {
+            let t = stage.translated();
+            for u in t.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
+                let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                    continue;
+                };
+                let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                let View::Shader(resource, _) = view else {
+                    continue;
+                };
+                let Some(texture) = crate::resource::host_resource(resource as This) else {
+                    continue;
+                };
+                // SAFETY: a live resource.
+                let d = unsafe { texture.GetDesc() };
+                if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && matches!(d.Format.0, 27..=29) {
+                    crate::mirror::note_colour(resource);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Before the sky is drawn into a mirror view's lit image (this draw's
+    /// first target): the light around, added there within the draw's
+    /// scissor. True if the pass was recorded.
+    fn mirror_light(&self, list: &HostList) -> bool {
+        const RENDER_TARGET: u32 = 0x4;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        let (Some(&lit), Some(colour)) = (self.targets.first(), crate::mirror::colour()) else {
+            return false;
+        };
+        if crate::mirror::level() == 0.0 || colour == lit {
+            return false;
+        }
+        let rect = match (self.scissors.first(), self.viewports.first()) {
+            (Some(rect), _) => *rect,
+            (None, Some(v)) => windows::Win32::Foundation::RECT {
+                left: v.TopLeftX as i32,
+                top: v.TopLeftY as i32,
+                right: (v.TopLeftX + v.Width) as i32,
+                bottom: (v.TopLeftY + v.Height) as i32,
+            },
+            (None, None) => return false,
+        };
+        crate::list::ensure_state(list, lit as This, RENDER_TARGET);
+        crate::list::ensure_state(list, colour as This, PIXEL_SHADER_RESOURCE);
+        crate::mirror::light(list, lit as This, colour as This, rect)
+    }
+
     /// Brings the host list up to date for a draw, returning the bound pipeline;
     /// `None` if the draw cannot run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> Option<&'static HostPipeline> {
@@ -2349,6 +2405,16 @@ impl State {
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
+        }
+        if let Some(part) = p.stages.iter().find_map(|s| s.shader.mirror) {
+            match part {
+                crate::mirror::Part::Mask => self.mirror_colour(p),
+                crate::mirror::Part::Sky => {
+                    if self.mirror_light(list) {
+                        self.replay(list);
+                    }
+                }
+            }
         }
         if !self.bind(list, p, false) {
             return None;
@@ -4748,6 +4814,10 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_drop(self.pipeline as This);
@@ -4797,6 +4867,30 @@ impl State {
         }
     }
 
+    /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first
+    /// root constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if unknown.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
+    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before).
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"))
+            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && !crate::pipeline::builder_runs()
+    }
+
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
@@ -4808,15 +4902,7 @@ impl State {
         // constant): water's reflections are left as they are (the depth
         // here is of what lies under it).
         let layer = match role {
-            Role::Miss => t
-                .used
-                .iter()
-                .find(|u| u.root == RootType::Constants)
-                .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
-                    Some(Root::Constants(c)) => c.first().copied(),
-                    _ => None,
-                })
-                .unwrap_or(u32::MAX),
+            Role::Miss => self.miss_layer(p),
             _ => 0,
         };
         // The alpha layer only with VICTORY_AMBIENT_SPECULAR_ALPHA=1: its pixels
@@ -4840,6 +4926,7 @@ impl State {
         else {
             return false;
         };
+        let found_views: std::cell::RefCell<Vec<(u64, usize)>> = std::cell::RefCell::default();
         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
             t.used.iter().find(|u| {
                 u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -4863,7 +4950,11 @@ impl State {
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            let handle = heap.gpu_handle((start + offset * 4) / 32);
+            if kind == ResourceType::Srv {
+                found_views.borrow_mut().push((handle.ptr, resource));
+            }
+            Some((desc, handle))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -5115,6 +5206,15 @@ impl State {
                 crate::ambient::note_miss(MissNote::NotReady);
             }
             return false;
+        }
+        let depth_title = found_views.borrow().iter().find(|(h, _)| *h == depth.ptr).map(|&(_, r)| r);
+        if let Some(resource) = depth_title {
+            let state = if seen.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+                DEPTH_READ | SHADER_RESOURCE
+            } else {
+                SHADER_RESOURCE
+            };
+            crate::list::ensure_state(list, resource as This, state);
         }
         let ran = crate::ambient::after(list, role, &Views {
             image,
@@ -6331,6 +6431,10 @@ impl State {
             why("no host signature");
             return false;
         };
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            return false;
+        }
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;

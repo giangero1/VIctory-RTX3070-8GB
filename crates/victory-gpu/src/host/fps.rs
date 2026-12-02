@@ -172,12 +172,21 @@ pub(super) struct Overlay {
 /// than the presents that can be in flight.
 const RETIRE_AFTER: u64 = 16;
 
-/// The counter is shown with the launcher's "Statistics on screen" row only
-/// (`VICTORY_FPS_OVERLAY=1`, or `VICTORY_PANEL=1`, which that row sets); off
-/// by default, so nothing is drawn over the picture unasked.
+/// The counter is shown with `VICTORY_FPS_OVERLAY=1`, `VICTORY_PANEL=1`, `VICTORY_FPS_LINE=1`,
+/// or toggled at runtime from the F4 menu.
+pub(super) fn fps_line_on() -> &'static std::sync::atomic::AtomicBool {
+    static ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(
+            crate::switch::on("VICTORY_FPS_OVERLAY")
+                || crate::switch::on("VICTORY_PANEL")
+                || std::env::var_os("VICTORY_FPS_LINE").is_some_and(|v| v == "1"),
+        )
+    })
+}
+
 fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_FPS_OVERLAY") || crate::switch::on("VICTORY_PANEL"))
+    fps_line_on().load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Overlay {

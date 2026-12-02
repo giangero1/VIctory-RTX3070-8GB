@@ -5087,9 +5087,11 @@ impl HostHeap {
 
     fn make_at_inner(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
         let kept = make_twinned(view, self.at(index), self.twin(index));
-        if kept.is_none() {
-            null_for(view, self.at(index));
-        }
+        let stand_in = if kept.is_none() {
+            neutral_for(view, self.at(index))
+        } else {
+            None
+        };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         let (stride, address) = if kept.is_some() {
@@ -5098,7 +5100,7 @@ impl HostHeap {
             (0, 0)
         };
         self.write_view_metadata(index, stride, address);
-        self.replace_kept(index, kept.flatten())
+        self.replace_kept(index, kept.flatten().or(stand_in))
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,

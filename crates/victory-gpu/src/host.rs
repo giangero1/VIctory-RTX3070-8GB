@@ -5330,8 +5330,10 @@ impl Drop for ProfClose<'_> {
     }
 }
 mod fps;
+pub(crate) mod leila;
 mod mark;
 mod panel;
+pub(super) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 mod place;
 pub(crate) mod present_aside;
 mod send;
@@ -11850,6 +11852,8 @@ struct Presenter {
     tearing: bool,
     presents_tearing: bool,
     panel: panel::Panel,
+    /// Leila's mod menu (F4; `VICTORY_LEILA_MENU=1`).
+    leila: leila::Leila,
 }
 
 /// Whether the swap chain may show a frame at once rather than at the next
@@ -11963,6 +11967,7 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
+        METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
@@ -13102,6 +13107,7 @@ impl Host {
             p.panel.draw(self, copy, &back, (width, height), format);
             p.fps.frame(crate::streamline::generated_frames());
             p.fps.draw(self, copy, &back, (width, height), format);
+            p.leila.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -13193,6 +13199,7 @@ impl Host {
             }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
+            p.leila.frame();
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -13296,6 +13303,7 @@ impl Host {
                 tearing,
                 presents_tearing: tearing,
                 panel: panel::Panel::new(),
+                leila: leila::Leila::new(),
             })
         }
     }

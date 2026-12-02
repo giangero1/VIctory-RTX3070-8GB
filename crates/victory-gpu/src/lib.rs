@@ -20,6 +20,8 @@ mod ahead;
 #[cfg(windows)]
 mod pooled;
 mod ambient;
+#[cfg(windows)]
+mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -55,6 +57,12 @@ mod heap;
 mod heap_marks;
 #[cfg(windows)]
 mod host;
+/// Leila's mod menu is shown (`host/leila.rs`): the title gets no keyboard or mouse meanwhile.
+pub static LEILA_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether a host overlay menu is open (the title gets no keyboard or mouse then).
+pub fn menu_open() -> bool {
+    LEILA_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Hardware ray tracing (`VICTORY_HW_RT=1`, off).
 pub mod hwrt;
 #[cfg(windows)]
@@ -123,6 +131,9 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Leila's mod menu: what the engine lends it.
+#[cfg(windows)]
+pub use host::leila::{Actions as LeilaActions, Ask as LeilaAsk, Status as LeilaStatus, provide as provide_leila_actions};
 #[cfg(windows)]
 pub use stall::set_title_range;
 /// Reserves the address space for memory shaders read by address; call it

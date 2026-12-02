@@ -428,10 +428,20 @@ extern "system" fn window_proc(
             let front = unsafe { wm::GetForegroundWindow() } == hwnd;
             keep_cursor(hwnd, front);
         }
-        // No cursor over the picture while the mouse turns the camera.
-        wm::WM_SETCURSOR if lparam & 0xFFFF == wm::HTCLIENT as isize && crate::modules::gameinput::controls().mouse => {
+        // Show the arrow while an overlay menu is open; otherwise hide it over camera control.
+        wm::WM_SETCURSOR
+            if lparam & 0xFFFF == wm::HTCLIENT as isize
+                && (victory_gpu::menu_open() || crate::modules::gameinput::controls().mouse) =>
+        {
+            let menu = victory_gpu::menu_open();
             // SAFETY: a plain call.
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            unsafe {
+                wm::SetCursor(if menu {
+                    wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
+                } else {
+                    std::ptr::null_mut()
+                })
+            };
             return 1;
         }
         _ => {}

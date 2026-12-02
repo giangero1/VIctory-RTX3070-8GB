@@ -1576,6 +1576,10 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            // While an overlay menu is open, the title gets no keyboard input.
+            if victory_gpu::menu_open() {
+                return Vec::new();
+            }
             let mut down = scripted();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
@@ -1605,7 +1609,7 @@ mod host {
             let now = Instant::now();
             let dt = self.mouse.2.map_or(0.008, |t| now.duration_since(t).as_secs_f32()).clamp(0.001, 0.1);
             self.mouse.2 = Some(now);
-            if !focused() {
+            if !focused() || victory_gpu::menu_open() {
                 self.mouse.0 = 0.0;
                 self.mouse.1 = 0.0;
                 return Mouse::default();

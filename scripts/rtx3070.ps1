@@ -4,6 +4,9 @@ param(
     # 0 = uncapped (no 30 fps title limiter); pass e.g. 60 or 30 to cap.
     [ValidateRange(0, 999)][int]$Fps = 0,
     [ValidateSet('performance', 'balanced', 'quality')][string]$Dlss = 'performance',
+    # Opt-in F4 mod menu (VICTORY_LEILA_MENU=1) & JSON story-save capture (VICTORY_SAVE_CAPTURE).
+    [switch]$ModMenu,
+    [switch]$SaveCapture,
     [switch]$DryRun
 )
 
@@ -94,6 +97,12 @@ $overrides = @{
 }
 if (Test-Path -LiteralPath (Join-Path $profileDir 'profile.toml') -PathType Leaf) {
     $overrides.VICTORY_TITLE_PROFILE_DIR = $profileDir
+}
+if ($ModMenu) {
+    $overrides.VICTORY_LEILA_MENU = '1'
+}
+if ($SaveCapture) {
+    $overrides.VICTORY_SAVE_CAPTURE = Join-Path $data 'saves-json'
 }
 $launcherFps = if ($Fps -eq 0) {
     $overrides.VICTORY_TITLE_FPS = '0'

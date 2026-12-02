@@ -397,6 +397,25 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
+/// For the light of a mirror's view (`crate::mirror`): what the resolve's
+/// stand-in gives a room, to be given to the mirror's view too. The cells
+/// (their last one the slow mean of the light the picture sends out) and the
+/// points (each colour's light at a place of the picture, in `w`), both
+/// buffers in the unordered access state; the share of the estimate and the
+/// constant. `None` while the stand-in is off or has kept no frame yet.
+pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, f32, f32)> {
+    let (level, constant) = match set() {
+        Set::Off => return None,
+        Set::Estimate(level) => (level, 0.0),
+        Set::Constant(level) => (0.0, level),
+    };
+    if constant == 0.0 && !KEPT.load(AtomicOrdering::Relaxed) {
+        return None;
+    }
+    let pass = pass()?;
+    Some((&pass.cells, &pass.points, level, constant))
+}
+
 /// Bytes of the floor's counts (five words, and one spare).
 const STATS_BYTES: u64 = 24;
 

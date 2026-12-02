@@ -417,6 +417,31 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Leila's mod menu (VICTORY_LEILA_MENU=1): the game's own actions found and its cheat update
+    // hooked, the menu lent a way to queue them for the game's thread.
+    #[cfg(windows)]
+    if execute && victory_loader::leila_actions::wanted() {
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::leila_actions::start(image.base(), image.info()) } {
+            Ok(said) => {
+                println!("leila menu: {said}; F4 opens it");
+                victory_hle::provide_leila_actions(victory_hle::LeilaActions {
+                    ask: leila_ask,
+                    last: victory_loader::leila_actions::last,
+                    status: leila_status,
+                });
+            }
+            Err(why) => println!("leila menu: off: {why}"),
+        }
+    }
+    // Leila: story saves written out as JSON as they are loaded and saved (VICTORY_SAVE_CAPTURE).
+    #[cfg(windows)]
+    if execute && victory_loader::save_capture::folder().is_some() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let set = unsafe { victory_loader::save_capture::apply(image.base(), size) };
+        println!("save capture: {}", if set { "on" } else { "off (not this build of the title)" });
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and with a title profile
     // that has a `frame_rate` group the title is given the matching rate
@@ -941,4 +966,33 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// Leila's mod menu: what it asks, handed to the game's thread.
+#[cfg(windows)]
+fn leila_ask(ask: victory_hle::LeilaAsk) {
+    use victory_hle::LeilaAsk as A;
+    use victory_loader::leila_actions::{Action, ask as queue};
+    queue(match ask {
+        A::Heal => Action::Heal,
+        A::ClearWanted => Action::ClearWanted,
+        A::SetWanted(level) => Action::SetWanted(level),
+        A::NeverWanted(on) => Action::NeverWanted(on),
+        A::Vehicle(n) => Action::Vehicle(n),
+        A::SetTime(hour, minute) => Action::SetTime(hour, minute),
+        A::ClockPaused(on) => Action::ClockPaused(on),
+        A::Weather(i) => Action::Weather(i),
+        A::WeatherFreeze => Action::WeatherFreeze,
+        A::WeatherFree => Action::WeatherFree,
+        A::SavePosition => Action::SavePosition,
+        A::TeleportSaved => Action::TeleportSaved,
+        A::TeleportForward(m) => Action::TeleportForward(m),
+    });
+}
+
+/// Leila's mod menu: what the game shows it, as last read on the game's thread.
+#[cfg(windows)]
+fn leila_status() -> victory_hle::LeilaStatus {
+    let i = victory_loader::leila_actions::info();
+    victory_hle::LeilaStatus { position: i.position, clock: i.clock, weather: i.weather, wanted: i.wanted }
 }
