@@ -120,12 +120,22 @@ fn presenter(jobs: std::sync::mpsc::Receiver<Job>) {
     }
 }
 
+/// Present flags for a flip-model swap chain: `DXGI_PRESENT_ALLOW_TEARING` is
+/// only valid when `sync_interval == 0` in windowed/borderless mode.
+pub(crate) fn present_flags(presents_tearing: bool, sync_interval: u32) -> DXGI_PRESENT {
+    if presents_tearing && sync_interval == 0 {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    }
+}
+
 /// The Present call with frame generation's timing and closing markers.
 pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenting: Option<crate::streamline::Presenting>) {
     let called = crate::streamline::present_called(&presenting);
     // SAFETY: our swap chain; its back buffer's copy is on the queue.
     unsafe {
-        let shown = swap_chain.Present(0, if *tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+        let shown = swap_chain.Present(0, present_flags(*tearing, 0));
         if shown.is_err() && *tearing {
             // Refused (full screen, say): at the next refresh from here on.
             tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");

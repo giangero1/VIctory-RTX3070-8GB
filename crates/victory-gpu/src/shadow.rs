@@ -179,6 +179,8 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Whether this card side is counted against `CARD_BYTES[0]` / `WINDOW_CARD_BYTES`.
+    vram_counted: bool,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -4321,10 +4323,12 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+            if card.vram_counted {
+                if window {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                } else {
+                    CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                }
             }
             if card.before.get_mut().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -7049,6 +7053,7 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
+                vram_counted: true,
             });
         }
         let shadow = Arc::new(shadow);
@@ -7226,6 +7231,7 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
+            vram_counted: true,
         });
         Some(shadow)
     }
@@ -7728,6 +7734,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                         touched: Default::default(),
                         me: std::sync::OnceLock::new(),
                         size,
+                        vram_counted: true,
                     };
                     (on_card, Some(card))
                 }
@@ -8019,6 +8026,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         if USED.fetch_add(len, Ordering::Relaxed) + len <= most { host.uav_buffer(len) } else { None }
     };
     let counted = if alive && on_card.is_some() { len } else { 0 };
+    let vram_counted = on_card.is_some();
     if on_card.is_none() {
         by_address_in_pc(len, room, most);
     }
@@ -8028,8 +8036,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // Only count card-resident buffers against `WINDOW_CARD_BYTES`; PC-RAM
+    // fallbacks must not inflate card-window accounting.
+    if vram_counted {
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
@@ -8045,6 +8056,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        vram_counted,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -8199,6 +8211,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        vram_counted: true,
     };
     let (buffer, data, card) = if tiled && crate::tilepool::usable(crate::tilepool::Kind::Plain) {
         // Tiled: the room on the card is asked first, so that no whole

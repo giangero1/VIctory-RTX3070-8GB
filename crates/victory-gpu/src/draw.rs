@@ -508,6 +508,8 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// Pixels of each 2x2 quad kept by `OMSetSampleMaskX` (`None`: all four).
+    pixel_mask: Option<u32>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1830,6 +1832,7 @@ impl State {
             crate::descriptor::release_dynamic_batch(self.dynamic.drain(..));
         }
         self.pipeline = pipeline as usize;
+        self.pixel_mask = None;
         self.heaps = [0; 2];
         self.graphics.clear();
         self.compute.clear();
@@ -1892,6 +1895,25 @@ impl State {
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.rebound(OTHERS, self.pipeline != pipeline as usize);
         self.pipeline = pipeline as usize;
+    }
+
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.pixel_mask = victory_shader::emit::quad_pixels(mask);
+    }
+
+    fn graphics_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        let plain = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if self.pixel_mask.is_none() || plain.compute {
+            return Some(plain);
+        }
+        let masked = crate::pipeline::host_pipeline_masked(self.pipeline as This);
+        if masked.is_some() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!("console sample mask twin pipeline active (VICTORY_SAMPLE_MASK=0: baseline)");
+            });
+        }
+        masked.or(Some(plain))
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -2219,6 +2241,9 @@ impl State {
             return if kind == USER_RT_TOP { console as u32 } else { (console >> 32) as u32 };
         }
         // All of every group, unless the dispatch says otherwise.
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask.unwrap_or(0xf);
+        }
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
@@ -2397,7 +2422,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
         }
-        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let p = self.graphics_pipeline()?;
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return None;
@@ -6374,7 +6399,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.graphics_pipeline() else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -7814,5 +7839,28 @@ mod zero_alloc_tests {
             fast_ns / DRAWS as f64,
             base_ns / fast_ns
         );
+    }
+
+    #[test]
+    fn the_sample_mask_reaches_the_masked_pixel_shader() {
+        use super::State;
+        let word = |s: &State| s.host_word(false, victory_shader::emit::USER_PIXEL_MASK, 0, 0, None, None);
+        let mut s = State::default();
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b0110), 0b0110));
+        s.set_sample_mask(0xffff_0000_0000_ffff);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b1001), 0b1001));
+        s.set_sample_mask(0x0000_0000_0000_ffff);
+        assert_eq!(word(&s), 0b0001);
+        s.set_sample_mask(0);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0), 0));
+        s.set_sample_mask(0x0001_0001_0001_0001);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(u64::MAX);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.reset(std::ptr::null());
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
     }
 }

@@ -149,6 +149,12 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// The address of the builder's root view it was first taken for, when
+    /// nothing packed was there yet (`ReTerryDavis/ReVIctory` PR #33).
+    view: Option<u64>,
+    /// Read-only loose page not yet named for a builder write.
+    loose: bool,
+    named: u64,
 }
 
 /// A packed structure the builder came to.
@@ -482,18 +488,34 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.pages.insert(page, Held {
+            at,
+            copy,
+            taken: 0,
+            looked: u64::MAX,
+            born: self.frame,
+            owners: 0,
+            theirs: false,
+            view: None,
+            loose: false,
+            named: self.frame,
+        });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
 
-    /// The packed structure at `address` is gone: the pages it alone had are
-    /// given back.
+    /// The packed structure at `address` is gone: the pages it alone had
+    /// (including adopted `view` tail pages) are given back.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
-        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+        let last = (address + packed.len - 1) / PAGE;
+        for page in address / PAGE..=last.max((address + VIEW - 1) / PAGE) {
             let Some(held) = self.pages.get_mut(&page) else { continue };
-            held.owners = held.owners.saturating_sub(1);
+            if page <= last {
+                held.owners = held.owners.saturating_sub(1);
+            } else if held.view != Some(address) {
+                continue;
+            }
             if held.owners == 0 && held.theirs {
                 self.free.push((held.copy, held.at));
                 self.pages.remove(&page);
@@ -573,6 +595,12 @@ impl Memory {
         let mut end = first;
         while end * PAGE < address + len && self.map(end) {
             end += 1;
+        }
+        let frame = self.frame;
+        for page in first..end {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.named = frame;
+            }
         }
         self.bring(first, end);
     }
@@ -675,7 +703,16 @@ impl Memory {
                 }
                 if let Some(held) = self.pages.get_mut(&page) {
                     held.owners += 1;
-                    held.theirs |= new;
+                    held.loose = false;
+                    held.theirs |= new || held.view == Some(address);
+                }
+            }
+            for page in last + 1..=(address + VIEW - 1) / PAGE {
+                if let Some(held) = self.pages.get_mut(&page)
+                    && held.view == Some(address)
+                {
+                    held.theirs = true;
+                    held.loose = false;
                 }
             }
             self.stats.packed_bytes += len;
@@ -1098,6 +1135,15 @@ pub(crate) fn ready(
                 }
                 let before = held(m);
                 m.ready(at, BUILT);
+                for page in at / PAGE..=(at + BUILT - 1) / PAGE {
+                    if let Some(held) = m.pages.get_mut(&page) {
+                        held.loose = false;
+                        if held.owners == 0 {
+                            held.view = None;
+                            held.theirs = false;
+                        }
+                    }
+                }
                 came[1] += held(m).saturating_sub(before);
             }
         }
@@ -1112,7 +1158,21 @@ pub(crate) fn ready(
                 came[3] += held(m).saturating_sub(before);
             }
             None => {
+                let pages = at / PAGE..=(at + VIEW - 1) / PAGE;
+                let fresh: [bool; 8] =
+                    std::array::from_fn(|i| (i as u64) < VIEW / PAGE + 1 && m.copy_of(at / PAGE + i as u64).is_none());
+                let read_only = !(builds && written.contains(&at));
                 m.ready(at, if builds { VIEW } else { PAGE });
+                for (i, page) in pages.enumerate() {
+                    if fresh[i]
+                        && let Some(held) = m.pages.get_mut(&page)
+                    {
+                        if builds {
+                            held.view = Some(at);
+                        }
+                        held.loose = read_only;
+                    }
+                }
                 came[2] += held(m).saturating_sub(before);
             }
         }

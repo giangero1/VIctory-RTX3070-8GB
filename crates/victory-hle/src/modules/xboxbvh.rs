@@ -46,28 +46,38 @@ pub fn census() -> bool {
 }
 
 /// Whether the library's builds, copies, rehydrations and validations are skipped
-/// (`VICTORY_BVH_STUB=1`; off by default until drives show it; `0` or unset: they run): only while
-/// nothing of ours or the title's uses what they make, so not with the title's structure builder's
-/// programs (`VICTORY_BVH_BUILDER=1`), the census (`VICTORY_HW_RT_CENSUS=1`) or hardware ray
-/// tracing (`VICTORY_HW_RT=1`, whose host structures are built from these calls).
+/// (`VICTORY_BVH_STUB`, default on unless `=0` when all ray-tracing paths are off):
+/// only while nothing of ours or the title's uses what they make, so not with the
+/// title's structure builder's programs (`VICTORY_BVH_BUILDER=1`), the census
+/// (`VICTORY_HW_RT_CENSUS=1`) or hardware ray tracing (`VICTORY_HW_RT=1`, whose
+/// host structures are built from these calls).
 ///
-/// Why (PR #418 by wellisrite): with the builder's programs off, the work the library records is
-/// dropped on the card anyway (some 320-357 dispatches a frame in a busy area, "a stage of the
-/// ray-tracing structure builder, which is off"), while the library still allocates upload memory
-/// and descriptors on the CPU for it: a report showed "Failed to allocate upload buffer" at load
-/// on Series X and a null write in heavy scenes on Series S, both gone with the calls skipped.
-/// The title's node memory is not built without the builder either way (the census: static
-/// structures stay packed, dynamic ones are not built), and the stand-in walk answers without it.
+/// Why (PR #418 by wellisrite; default-on in `MiniVI #401`): with the builder's
+/// programs off, the work the library records is dropped on the card anyway
+/// (some 320-357 dispatches a frame in a busy area, "a stage of the ray-tracing
+/// structure builder, which is off"), while the library still allocates upload
+/// memory and descriptors on the CPU for it.
 ///
 /// What may differ: a build asked for post-build information (compacted size) leaves it
 /// unwritten, and a copy of a skipped build copies nothing. The first of each is logged once a
 /// run, so a drive shows whether the title asks for them.
+pub fn stub_requested(bvh_stub: Option<&str>, hwrt: bool, bvh_builder: bool, census: bool) -> bool {
+    !hwrt && !bvh_builder && !census && bvh_stub.is_none_or(|v| v.trim() != "0")
+}
+
 pub fn stub() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("VICTORY_BVH_STUB").is_some_and(|v| v == "1");
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        asked && !builder && !census() && !victory_gpu::hwrt::asked()
+        let on = stub_requested(
+            std::env::var("VICTORY_BVH_STUB").ok().as_deref(),
+            victory_gpu::hwrt::asked(),
+            std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+            census(),
+        );
+        if on {
+            tracing::info!("XboxBvhBuilder: RT-off BVH build/rehydrate stub active (VICTORY_BVH_STUB=0 disables)");
+        }
+        on
     })
 }
 
@@ -605,5 +615,16 @@ mod tests {
         let inputs = Inputs { kind: 1, flags: 0, count: 1, layout: 0, descs: &raw const geometry as u64 };
         let s = describe(&inputs);
         assert!(s.contains("indices 36 vertices 8") && s.contains("stride 12"), "{s}");
+    }
+
+    #[test]
+    fn stub_defaults_on_only_when_raytracing_paths_are_off() {
+        assert!(stub_requested(None, false, false, false));
+        assert!(stub_requested(Some("1"), false, false, false));
+        assert!(!stub_requested(Some("0"), false, false, false));
+        assert!(!stub_requested(Some(" 0 "), false, false, false));
+        assert!(!stub_requested(None, true, false, false));
+        assert!(!stub_requested(None, false, true, false));
+        assert!(!stub_requested(None, false, false, true));
     }
 }

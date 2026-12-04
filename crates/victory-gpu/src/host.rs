@@ -174,9 +174,12 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     }
     let step = budget / 100;
     let aim = line.saturating_sub(5 * step);
+    // Clamp the fast-eviction trigger below 100% of DXGI budget so small cards
+    // where `real_line` sits near 95-96% still wake up SHORT_MS before paging.
+    let short_at = line.saturating_add(5 * step).min(budget.saturating_sub(2 * step));
     if used < line.saturating_sub(2 * step) {
         (KEPT_MS, u64::MAX)
-    } else if used < line + 5 * step {
+    } else if used < short_at {
         (IDLE_MS, used.saturating_sub(aim))
     } else {
         (SHORT_MS, used.saturating_sub(aim))
@@ -1286,7 +1289,7 @@ fn framegen_reserve(budget: u64) -> u64 {
     if !crate::streamline::framegen_planned() {
         return 0;
     }
-    let reserve = asked.unwrap_or_else(|| framegen_reserve_of(budget));
+    let reserve = asked.unwrap_or_else(|| framegen_reserve_for(budget, crate::streamline::framegen_frames_requested()));
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if reserve != 0 && !SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
@@ -1302,6 +1305,20 @@ fn framegen_reserve(budget: u64) -> u64 {
 /// [`framegen_reserve`]'s own rule for a `budget` in bytes.
 fn framegen_reserve_of(budget: u64) -> u64 {
     (budget / 16).clamp(256 << 20, 512 << 20)
+}
+
+/// Frame generation reserve scaled for 8 GB cards and RTX 50 Multi Frame Generation:
+/// cards with `<= 9 GiB` budget reserve 768 MiB base for 2x FrameGen, and any card
+/// adds 256 MiB per extra generated frame above 2x (capped at 1,280 MiB).
+fn framegen_reserve_for(budget: u64, frames: u32) -> u64 {
+    const SMALL_CARD_BUDGET: u64 = 9 << 30;
+    let extra = u64::from(frames.saturating_sub(2)) * (256 << 20);
+    let base = if budget > 0 && budget <= SMALL_CARD_BUDGET {
+        768 << 20
+    } else {
+        framegen_reserve_of(budget)
+    };
+    (base + extra).min(1280 << 20)
 }
 
 /// Bytes taken off the budget of the card's memory since DLSS ran out of it ([`dlss_out_of_memory`]).
@@ -1634,209 +1651,6 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    /// Frame generation's share of the budget: a sixteenth, between 256 MB and 512 MB.
-    #[test]
-    fn frame_generation_is_left_a_sixteenth_of_the_budget_within_its_bounds() {
-        let mb = |n: u64| n << 20;
-        assert_eq!(super::framegen_reserve_of(mb(3000)), mb(256)); // a 4 GB card's budget
-        assert_eq!(super::framegen_reserve_of(mb(5600)), mb(350)); // 8 GB
-        assert_eq!(super::framegen_reserve_of(mb(11_013)), mb(512)); // 12 GB
-        assert_eq!(super::framegen_reserve_of(mb(28_400)), mb(512)); // 32 GB
-    }
-
-    /// What DLSS's failures take off the budget grows in steps and stops.
-    #[test]
-    fn the_budget_comes_down_in_steps_for_dlss_and_no_further_than_the_most() {
-        let mut shed = 0;
-        let mut steps = 0;
-        while let Some(next) = super::dlss_shed_next(shed) {
-            assert_eq!(next - shed, super::DLSS_SHED_STEP);
-            shed = next;
-            steps += 1;
-        }
-        assert_eq!((shed, steps), (super::DLSS_SHED_MOST, 4));
-    }
-
-    /// A list of ours is found by its name, with the debug layer's note or not.
-    #[cfg(feature = "diagnostics")]
-    #[test]
-    fn a_list_is_found_by_the_number_in_its_name() {
-        assert_eq!(super::list_number("victory host list 7"), Some(7));
-        assert_eq!(super::list_number("victory host list 158 (debug layer indirect)"), Some(158));
-        assert_eq!(super::list_number("victory host list 7x"), None);
-        assert_eq!(super::list_number("victory host list 7 x"), None);
-        assert_eq!(super::list_number("another list 7"), None);
-        assert_eq!(super::list_number(""), None);
-    }
-
-    /// What is there of a range some of whose pages are not: those bytes,
-    /// counted, and zeros for the rest, whatever the buffer held.
-    #[test]
-    fn what_is_there_is_read_and_the_rest_is_zeros() {
-        use windows_sys::Win32::System::Memory::*;
-        const SIZE: usize = 0x8_0000;
-        // SAFETY: a reservation of ours; only committed pages are written.
-        unsafe {
-            let at = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
-            assert!(!at.is_null());
-            // 0-0x1_1000 and 0x3_0000-0x4_0000 are there.
-            for (from, len) in [(0, 0x1_1000), (0x3_0000, 0x1_0000)] {
-                assert!(!VirtualAlloc(at.add(from).cast(), len, MEM_COMMIT, PAGE_READWRITE).is_null());
-                at.add(from).write_bytes(0x5a, len);
-            }
-            // From an address inside a page, as textures are packed.
-            let mut out = vec![0x77u8; SIZE - 0x300];
-            assert_eq!(super::read_there(at.add(0x300), &mut out), 0x1_1000 - 0x300 + 0x1_0000);
-            for (i, &b) in out.iter().enumerate() {
-                let from = i + 0x300;
-                let there = from < 0x1_1000 || (0x3_0000..0x4_0000).contains(&from);
-                assert_eq!(b, if there { 0x5a } else { 0 }, "byte {from:#x}");
-            }
-            // All there: one read.
-            let mut out = vec![0x77u8; 0x1_0000];
-            assert_eq!(super::read_there(at.add(0x1000), &mut out), 0x1_0000);
-            assert!(out.iter().all(|&b| b == 0x5a));
-            // Nothing there.
-            let mut out = vec![0x77u8; 0x1_0000];
-            assert_eq!(super::read_there(at.add(0x5_0000), &mut out), 0);
-            assert!(out.iter().all(|&b| b == 0));
-            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
-        }
-    }
-
-    /// Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
-    /// placeholders to the host: their bytes are read from their pages,
-    /// beside memory read as before and memory that is not there (zeros),
-    /// and they count as committed.
-    #[test]
-    fn views_in_the_books_alone_are_read_from_their_pages() {
-        use crate::watch::test_books::{IN_BOOKS, books};
-        use windows_sys::Win32::System::Memory::*;
-        const K: usize = 64 << 10;
-        books();
-        let (pages, more) = (vec![0x22u8; K], vec![0x33u8; K]);
-        // SAFETY: a reservation of ours, of which the first block is
-        // committed and written; the second and the fourth are views in the
-        // books, the third is not there.
-        unsafe {
-            let at = VirtualAlloc(std::ptr::null(), 4 * K, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
-            assert!(!at.is_null());
-            assert!(!VirtualAlloc(at.cast(), K, MEM_COMMIT, PAGE_READWRITE).is_null());
-            at.write_bytes(0x11, K);
-            let views = [(at as usize + K, K, pages.as_ptr() as usize), (at as usize + 3 * K, K, more.as_ptr() as usize)];
-            IN_BOOKS.lock().unwrap().extend(views);
-            let expected = |from: usize| match from / K {
-                0 => 0x11,
-                1 => 0x22,
-                3 => 0x33,
-                _ => 0,
-            };
-            // All there, from inside a page into the view in the books.
-            let mut out = vec![0xeeu8; 2 * K - 0x300];
-            assert!(super::read_into(at.add(0x300), &mut out));
-            assert!(out.iter().enumerate().all(|(i, &b)| b == expected(i + 0x300)));
-            // Over the block that is not there: no whole read; the copy has
-            // zeros there and the bytes around it, the views' from the pages.
-            let mut out = vec![0xeeu8; 4 * K];
-            assert!(!super::read_into(at, &mut out));
-            let mut out = vec![0xeeu8; 4 * K - 54];
-            super::copy_mapped(out.as_mut_ptr(), at.add(27), 4 * K - 54, false);
-            for (i, &b) in out.iter().enumerate() {
-                assert_eq!(b, expected(i + 27), "byte {:#x}", i + 27);
-            }
-            let mut out = vec![0xeeu8; 4 * K];
-            assert_eq!(super::read_there(at, &mut out), 3 * K);
-            assert!(out.iter().enumerate().all(|(i, &b)| b == expected(i)));
-            // Committed, as far as the title goes; the hole is not.
-            assert!(crate::texture::committed(at, 2 * K));
-            assert!(crate::texture::committed(at.add(K + 5), K - 5));
-            assert!(!crate::texture::committed(at, 3 * K));
-            assert!(crate::texture::committed(at.add(3 * K), K));
-            IN_BOOKS.lock().unwrap().retain(|view| !views.contains(view));
-            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
-        }
-    }
-
-    /// Zeros for a title destination that went meanwhile are no fault.
-    #[test]
-    fn zeros_where_nothing_is_are_lost() {
-        use windows_sys::Win32::System::Memory::*;
-        // SAFETY: a reservation of ours, its first page committed.
-        unsafe {
-            let at = VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
-            assert!(!VirtualAlloc(at.cast(), 4096, MEM_COMMIT, PAGE_READWRITE).is_null());
-            at.write_bytes(7, 4096);
-            super::zero(at, 4096);
-            assert!(std::slice::from_raw_parts(at, 4096).iter().all(|&b| b == 0));
-            super::zero(at.add(4096), 4096);
-            VirtualFree(at.cast(), 0, MEM_RELEASE);
-        }
-    }
-
-    #[test]
-    fn sparse_copies_preserve_islands_and_observe_remaps() {
-        use windows_sys::Win32::System::Memory::*;
-        const N: usize = 5 << 16;
-        // SAFETY: we reserve a private region, commit selected pages inside it,
-        // and only directly access the pages while they are writable.
-        unsafe {
-            let base = VirtualAlloc(std::ptr::null(), N, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
-            assert!(!base.is_null());
-            let mut expected = vec![0; N];
-            for (offset, value) in [(0, 9), (2 << 16, 37), (N - 4096, 85)] {
-                let at = base.add(offset);
-                assert_eq!(VirtualAlloc(at.cast(), 4096, MEM_COMMIT, PAGE_READWRITE), at.cast());
-                at.write_bytes(value, 4096);
-                expected[offset..offset + 4096].fill(value);
-            }
-            for remap in [false, true] {
-                if remap {
-                    let mut old = 0;
-                    assert_ne!(VirtualProtect(base.cast(), 4096, PAGE_NOACCESS, &mut old), 0);
-                    expected[..4096].fill(0);
-                    let at = base.add(1 << 16);
-                    assert_eq!(VirtualAlloc(at.cast(), 4096, MEM_COMMIT, PAGE_READWRITE), at.cast());
-                    at.write_bytes(0xc7, 4096);
-                    expected[1 << 16..(1 << 16) + 4096].fill(0xc7);
-                }
-                let mut out = vec![0xee; N];
-                super::copy_mapped(out.as_mut_ptr().add(27), base.add(27), N - 54, false);
-                assert_eq!(out[27..N - 27], expected[27..N - 27]);
-                assert!(out[..27].iter().chain(&out[N - 27..]).all(|&v| v == 0xee));
-            }
-            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
-        }
-    }
-
-    use super::*;
-
-    #[test]
-    fn warp_adapter_accepts_only_software() {
-        // This probes DXGI without creating a D3D12 device or running a title.
-        // SAFETY: plain DXGI adapter queries.
-        let raw = unsafe {
-            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            else {
-                return;
-            };
-            factory.EnumWarpAdapter::<IDXGIAdapter>()
-        };
-        let Ok(raw) = raw else { return };
-        // SAFETY: EnumWarpAdapter returns a DXGI adapter, which implements
-        // IDXGIAdapter1; `raw` owns that interface.
-        let desc = unsafe { raw.cast::<IDXGIAdapter1>().unwrap().GetDesc1().unwrap() };
-        eprintln!(
-            "EnumWarpAdapter: vendor={:#x}, flags={:#x}",
-            desc.VendorId, desc.Flags
-        );
-        assert_eq!(
-            warp_adapter().is_ok(),
-            desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
-        );
-    }
-}
 
 /// Scratch buffers of batched clamps that lists which have run gave back
 /// ([`HostList::reset`]), in the common state, for the next list to batch.
@@ -1857,7 +1671,7 @@ pub(crate) struct HostList {
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: rec::Rec,
     pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     /// Scratch of hardware ray tracing's builds recorded into this list (`crate::hwrt`), with its
     /// size: it moves with the list, is used again only when the list is recorded again (after
@@ -3875,46 +3689,6 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
     pieces
 }
 
-#[cfg(test)]
-mod relay_tests {
-    use super::{flagged_pieces, landable};
-
-    /// Two flights and what follows each: nothing of the second lands
-    /// before the card has run it, and nothing behind a flight lands
-    /// before the flight.
-    #[test]
-    fn flights_land_in_the_order_they_were_sent() {
-        // Flight (fence 5), its write, a signal, flight (fence 6), its write.
-        let line = [Some(5), None, None, Some(6), None];
-        assert_eq!(landable(&line, 4), 0);
-        assert_eq!(landable(&line, 5), 3);
-        assert_eq!(landable(&line, 6), 5);
-        assert_eq!(landable(&line, u64::MAX), 5);
-        // Signals with no flight ahead land at once; behind one they wait.
-        assert_eq!(landable(&[None, None], 0), 2);
-        assert_eq!(landable(&[None, Some(9), None], 8), 1);
-        assert_eq!(landable(&[], 3), 0);
-        // After the first three landed, the rest when its turn comes.
-        assert_eq!(landable(&line[3..], 5), 0);
-        assert_eq!(landable(&line[3..], 6), 2);
-    }
-
-    /// A piece flagged under one range of a plan is fetched under every
-    /// range that holds a part of it; pieces of other copies are not.
-    #[test]
-    fn a_piece_flagged_under_one_range_is_fetched_under_all() {
-        let (a, b) = (0x1000usize, 0x2000usize);
-        // Copy a: piece 3 under two ranges, flagged under the first only;
-        // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
-        let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
-        let fetch = flagged_pieces(&flags);
-        assert!(fetch.contains(&(a, 3)));
-        assert!(!fetch.contains(&(a, 4)));
-        assert!(!fetch.contains(&(b, 3)));
-        assert!(fetch.contains(&(b, 9)));
-        assert_eq!(fetch.len(), 2);
-    }
-}
 
 /// The most host lists in the air before the flights are settled
 /// (`VICTORY_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
@@ -4089,6 +3863,21 @@ struct CardTake {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+}
+
+/// Splits joined-part boundary markers `(index, needs_gpu_wait)` around a `cut`
+/// index when `execute_parts` breaks a joined submission in two.
+fn split_part_waits(parts: &[(usize, bool)], cut: usize) -> (Vec<(usize, bool)>, Vec<(usize, bool)>) {
+    let first = parts.iter().copied().filter(|&(p, _)| p < cut).collect();
+    let second = parts.iter().filter(|&&(p, _)| p > cut).map(|&(p, w)| (p - cut, w)).collect();
+    (first, second)
+}
+
+/// Filters joined-part boundary markers to only those separated by a GPU wait
+/// or cross-queue borrow, shifting indices by `shift` (1 when an `own` list is
+/// prepended to `runs`).
+fn waited_part_indices(parts: &[(usize, bool)], shift: usize) -> Vec<usize> {
+    parts.iter().filter(|&&(_, w)| w).map(|&(n, _)| n + shift).collect()
 }
 
 /// A published submission ([`split_send`]), for [`sender`].
@@ -5336,6 +5125,7 @@ mod panel;
 pub(super) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 mod place;
 pub(crate) mod present_aside;
+mod rec;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -5350,57 +5140,6 @@ mod stamps;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
-#[cfg(test)]
-mod late_tests {
-    use super::{continues, join_ranges, touches};
-
-    /// Copies join only when both ends continue and the whole does not
-    /// overlap itself.
-    #[test]
-    fn copies_join_only_end_to_end_and_apart() {
-        // (destination, source, bytes)
-        assert!(continues((1000, 5000, 16), (1016, 5016, 32)));
-        assert!(continues((5000, 1000, 16), (5016, 1016, 32)));
-        // A gap, or only one side continues.
-        assert!(!continues((1000, 5000, 16), (1020, 5016, 32)));
-        assert!(!continues((1000, 5000, 16), (1016, 5020, 32)));
-        assert!(!continues((1000, 5000, 16), (1000, 5000, 16)));
-        // Together they would overlap: the second reads what the first wrote.
-        assert!(!continues((1000, 1016, 16), (1016, 1032, 16)));
-        assert!(!continues((1016, 1000, 16), (1032, 1016, 16)));
-        // They touch without overlapping.
-        assert!(continues((1000, 1032, 16), (1016, 1048, 16)));
-        assert!(!continues((usize::MAX - 8, 0, 8), (0, 8, 8)));
-    }
-
-    /// Ranges are found by what they hold, not by where they start, and a
-    /// range that only touches another's end does not touch it.
-    #[test]
-    fn ranges_touch_where_they_overlap() {
-        let mut ranges = Vec::new();
-        join_ranges(&mut ranges, [(40, 50), (10, 20), (20, 25), (45, 60), (7, 7)]);
-        assert_eq!(ranges, [(10, 25), (40, 60)]);
-        join_ranges(&mut ranges, [(25, 40)]);
-        assert_eq!(ranges, [(10, 60)]);
-        let ranges = [(10usize, 25usize), (40, 60), (100, 101)];
-        for (from, to, hit) in [
-            (0, 10, false),
-            (0, 11, true),
-            (24, 25, true),
-            (25, 40, false),
-            (25, 41, true),
-            (59, 200, true),
-            (60, 100, false),
-            (100, 101, true),
-            (101, 500, false),
-            (30, 30, false),
-            (50, 50, false),
-        ] {
-            assert_eq!(touches(&ranges, from, to), hit, "{from}..{to}");
-        }
-        assert!(!touches(&[], 0, usize::MAX));
-    }
-}
 
 /// Whether a title buffer copy that continues the one recorded before it
 /// in its list becomes one step with it (`VICTORY_JOIN_COPIES=1`; off by
@@ -5762,7 +5501,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
-                list,
+                list: rec::Rec::new(list),
                 list6,
                 rt_scratch: Mutex::default(),
                 queries: Mutex::default(),
@@ -7106,8 +6845,13 @@ impl Host {
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
-    /// at each place of `order` in `parts` ([`joins`]).
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    /// at each place of `order` in `parts` ([`joins`]); the bool records
+    /// whether a GPU-satisfied wait or cross-queue borrow separated that part
+    /// from the one before it (requiring a GPU joint barrier).
+    ///
+    /// No-wait join drain skip ported from `ReTerryDavis/ReVIctory` (`GPL-3.0`,
+    /// commit `b90eeea4a9ddd03dcb7a797b07094700e606efee`).
+    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -7119,8 +6863,7 @@ impl Host {
         } {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
-                    let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
-                    let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
+                    let (first, second) = split_part_waits(parts, cut);
                     self.execute_parts(lists, order, &first);
                     self.execute_parts(more, behind, &second);
                 }
@@ -7131,7 +6874,7 @@ impl Host {
         self.send_late(lists, order, parts);
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
         let apart = split_send();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -7543,7 +7286,7 @@ impl Host {
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
-        parts: &[usize],
+        parts: &[(usize, bool)],
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
@@ -7672,7 +7415,9 @@ impl Host {
             }
             None => runs,
         };
-        let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
+        let shift = usize::from(own.is_some());
+        let waited_parts = waited_part_indices(parts, shift);
+        let parts: Vec<usize> = parts.iter().map(|&(n, _)| n + shift).collect();
         // The plan for two queues: the textures' states before the preludes
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
@@ -7929,7 +7674,7 @@ impl Host {
                 lists,
                 preludes,
                 firsts,
-                parts,
+                parts: waited_parts,
                 take,
                 flown,
                 heaps: heaps_synced,
@@ -7980,7 +7725,7 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // `VICTORY_SPLIT_SUBMIT`: the same cut at every Nth run's first
             // list as in order, so one call does not name a whole
             // submission's memory at once.
@@ -8703,6 +8448,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.list.clear_held();
         // Every submission of the recording has run: its stamps are read
         // (`VICTORY_PROFILE=1`).
         prof::harvest(self);
@@ -8914,7 +8660,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
             // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { self.list.barriers(&[barrier]) };
         }
     }
 
@@ -9621,15 +9367,17 @@ impl HostList {
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // common state at the start of every recording. Flush before
+        // `WriteBufferImmediate` since `list2` bypasses `Rec`'s `Deref`.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
+            self.list.flush();
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -9652,13 +9400,13 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -9737,7 +9485,7 @@ impl HostList {
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { self.list.barriers(&barriers) };
         }
     }
 
@@ -9762,7 +9510,7 @@ impl HostList {
         );
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { self.list.barriers(&[barrier]) };
     }
 
     /// The state the list's indirect scratch buffer `scratch` is in at this
@@ -10428,21 +10176,6 @@ fn wide_refresh_enabled(setting: Option<&str>, logical_cpus: Option<usize>) -> b
     }
 }
 
-#[cfg(test)]
-mod wide_refresh_tests {
-    use super::wide_refresh_enabled;
-
-    #[test]
-    fn parallel_refresh_is_default_on_multicore_and_can_be_overridden() {
-        assert!(wide_refresh_enabled(None, Some(4)));
-        assert!(wide_refresh_enabled(None, Some(16)));
-        assert!(!wide_refresh_enabled(None, Some(2)));
-        assert!(!wide_refresh_enabled(None, None));
-        assert!(wide_refresh_enabled(Some("1"), Some(1)));
-        assert!(!wide_refresh_enabled(Some("0"), Some(16)));
-        assert!(wide_refresh_enabled(Some("auto"), Some(4)));
-    }
-}
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
 /// range that covers them: done before a step that writes title memory or
@@ -10648,72 +10381,6 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
     spans.into_iter().filter(|(_, s)| s.2).map(|(copy, (from, to, _))| (copy, from, to)).collect()
 }
 
-#[cfg(test)]
-mod written_spans_tests {
-    use super::{Touch, front_spans, split, written_spans};
-
-    #[test]
-    fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
-        use Touch::{Nothing, Part, Refresh, Write};
-        let found = front_spans(
-            [
-                Refresh(1, 10, 20),
-                Refresh(1, 12, 25),
-                Refresh(2, 0, 5),
-                Nothing,
-                Write(1),
-                // (Around what the part's own shaders write.)
-                Refresh(1, 0, 100),
-                Write(3),
-                Refresh(3, 1, 2),
-                Refresh(4, 7, 9),
-                Part,
-                // The next part's bytes under the first one's writes.
-                Refresh(1, 30, 40),
-                Write(4),
-                Refresh(4, 0, 9),
-            ]
-            .into_iter(),
-        );
-        assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
-    }
-
-    #[test]
-    fn a_submission_is_cut_between_its_lists() {
-        // Lists c and e are in neither half's order: they go with the first.
-        let Ok([first, second]) = split(vec!['a', 'b', 'c', 'd', 'e'], vec![1, 3, 0], 1) else {
-            panic!("no list is named twice");
-        };
-        let run = |(lists, order): &(Vec<char>, Vec<usize>)| order.iter().map(|&i| lists[i]).collect::<String>();
-        assert_eq!((run(&first), run(&second)), ("b".into(), "da".into()));
-        assert_eq!(first.0.len() + second.0.len(), 5);
-        assert!(split(vec!['a', 'b'], vec![0, 1, 0], 2).is_err());
-        assert!(split(vec!['a', 'b'], vec![0, 1], 0).is_err());
-    }
-
-    #[test]
-    fn what_is_written_is_refreshed_ahead_up_to_its_write() {
-        use Touch::{Nothing, Refresh, Write};
-        let mut found = written_spans(
-            [
-                Refresh(1, 10, 20),
-                Refresh(2, 0, 5),
-                Nothing,
-                Refresh(1, 30, 40),
-                Write(1),
-                Refresh(1, 0, 100),
-                Write(3),
-                Refresh(3, 1, 2),
-                Refresh(4, 7, 9),
-                Write(4),
-                Write(2),
-            ]
-            .into_iter(),
-        );
-        found.sort_unstable();
-        assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
-    }
-}
 
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
@@ -11831,10 +11498,28 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// Default triple-buffered swap chain (`BufferCount = 3`) so the GPU can
+/// render into a third back buffer while one is scanning out and one is
+/// queued, compatible with `DXGI_SWAP_EFFECT_FLIP_DISCARD`, `ALLOW_TEARING`,
+/// and Streamline DLSS-G / FSR 3 frame generation proxies.
+///
+/// Ported from `ReTerryDavis/ReVIctory` (`GPL-3.0`), commit
+/// `ea1c5709c10f5687197fc83d6383726b273fbe7f` (`ea1c570`).
+const BUFFERS: u32 = 3;
+
+/// Parses `VICTORY_SWAPCHAIN_BUFFERS` (default [`BUFFERS`], clamped to `2..=4`).
+fn swap_chain_buffers_value(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(BUFFERS, |n| n.clamp(2, 4))
+}
+
+fn swap_chain_buffers() -> u32 {
+    swap_chain_buffers_value(std::env::var("VICTORY_SWAPCHAIN_BUFFERS").ok().as_deref())
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    buffers: u32,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -12882,7 +12567,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                    .ResizeBuffers(p.buffers, width, height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -13179,6 +12864,7 @@ impl Host {
                         size: [width, height],
                         source_size: [source_size.0, source_size.1],
                         picture: letterbox.then(|| crate::compose::fit_rect(fit, (width, height))),
+                        buffers: p.buffers,
                     },
                 );
                 if present_aside::refused_tearing() {
@@ -13235,7 +12921,8 @@ impl Host {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // (Not with FSR 3 frame generation: its frame interpolation swap chain paces the presents.)
             let tearing = tearing(&factory) && !crate::streamline::fsr::asked_from_env();
-            tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
+            let buffers = swap_chain_buffers();
+            tracing::info!(buffers, tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13245,7 +12932,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
@@ -13285,12 +12972,17 @@ impl Host {
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             } };
+            // Disable DXGI Alt+Enter exclusive-fullscreen transitions so ALLOW_TEARING
+            // and frame-generation proxies stay in windowed/borderless mode.
+            // Ported from `ReTerryDavis/ReVIctory` (`GPL-3.0`), commit `ea1c570`.
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, buffers, allow_tearing = tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                buffers,
                 width,
                 height,
                 format,
@@ -13842,1491 +13534,10 @@ impl Host {
     }
 }
 
-/// For adapters without device-removed data (the software one): the last
-/// commands each list of the failed submission noted (diagnostics, with
-/// `VICTORY_D3D12_DRED`).
-fn last_notes(runs: &[&HostList]) -> String {
-    #[cfg(feature = "diagnostics")]
-    {
-        let mut text = String::new();
-        for (i, r) in runs.iter().enumerate() {
-            let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-            for (n, _) in notes.iter().rev().take(6).rev() {
-                text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
-            }
-        }
-        text
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = runs;
-        String::new()
-    }
-}
-
-/// Where the faulting address `va` lies against a range `(start, bytes)` a
-/// command reads (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
-    let end = start + bytes;
-    if va < start {
-        format!(" (fault {:#x} below its source)", start - va)
-    } else if va < end {
-        format!(" (fault at source +{:#x})", va - start)
-    } else {
-        format!(" (fault {:#x} past its source's end)", va - end)
-    }
-}
-
-/// The commands that may have been running where a list stopped at
-/// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
-/// before them say (`HostList::note_op`: diagnostics builds with
-/// device-removed data on).
-/// For a list that stopped at command `done`: what the indirect executions
-/// there ran, from the one before it to the next barrier (four at most), and
-/// what the heap slots their user data names hold now.
-#[cfg(feature = "diagnostics")]
-fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &indirects::Shared) -> String {
-    let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
-    let all = all.lock().unwrap_or_else(|e| e.into_inner());
-    let mut text = String::new();
-    let mut shown = 0;
-    let mesh = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
-    for (at, op) in history.iter().enumerate().skip(done.saturating_sub(1)) {
-        if shown == 4 || (at > done && *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER) {
-            break;
-        }
-        if !indirect(op) && !mesh(op) {
-            continue;
-        }
-        shown += 1;
-        let direct = mesh(op);
-        let nth = if direct { indirects::before(history, at, mesh) } else { indirects::before(history, at, indirect) };
-        let Some((what, words)) = all.nth(nth, direct) else {
-            continue;
-        };
-        text.push_str(&format!("; command {at} ran {what}"));
-        for (word, slot, what) in crate::descriptor::host::describe_slots(words) {
-            text.push_str(&format!(", word {word} slot {slot}: {what}"));
-        }
-    }
-    text
-}
-
-/// Whether `texture` was cut from a block in the card's memory: not in the
-/// PC's (`crate::resource::textures_in_pc`), and not an allocation of its own
-/// (a texture over half a block, or one the pool turned down). The runtime
-/// refuses an aliasing barrier on an allocation of its own, and the whole
-/// prelude with it (runs pre5-test6, 2026-11-28, and exp1-vram, 2026-11-29:
-/// 16 MB blocks, so every texture over 8 MB was one).
-pub(crate) fn in_card_heap(texture: &ID3D12Resource) -> bool {
-    let mut props = D3D12_HEAP_PROPERTIES::default();
-    // SAFETY: a plain query into a struct of ours.
-    unsafe { texture.GetHeapProperties(Some(&raw mut props), None) }.is_ok_and(|()| props.Type == D3D12_HEAP_TYPE_DEFAULT)
-        && crate::pool::pooled(texture)
-}
-
-fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..]
-        .iter()
-        .position(barrier)
-        .map_or(history.len(), |b| (done + b).max(done + 1));
-    let mut text = format!(", commands {from}..{to} between its barriers:");
-    let mut shown = 0;
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th (run 41).
-    for i in from.max(done.saturating_sub(4))..to {
-        let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
-            continue;
-        }
-        shown += 1;
-        let marker = i
-            .checked_sub(1)
-            .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
-    }
-    text
-}
-
-pub(crate) fn transition(
-    resource: &ID3D12Resource,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
-            }),
-        },
-    }
-}
-
-/// Every translated shader indexes the descriptor heaps directly (Shader
-/// Model 6.6). Windows 10's own Direct3D 12 refuses those root signature
-/// flags ("Unsupported bit-flag set (root signature flags c00)"): no pipeline
-/// could be made, and the title failed a few seconds later with nothing said
-/// of why (RTX 2080 Ti and RTX 2070 reports, Windows 10, 2026-11-27). Said
-/// plainly here, and the process ends.
-fn require_direct_heaps(device: &ID3D12Device) {
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-    // SAFETY: the feature query writes the structure of the given size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
-    };
-    let model_ok = asked.is_ok() && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-    let root_ok = root_with_direct_heaps(device);
-    if model_ok && root_ok {
-        return;
-    }
-    let text = format!(
-        "Error: this PC's Direct3D 12 cannot run the translated shaders: they need Shader Model 6.6 with directly indexed descriptor heaps (highest shader model here {:#x}; such a root signature was {}). Windows 10's built-in Direct3D 12 does not have it, Windows 11 does: on Windows 10 put Microsoft's newer runtime (scripts\\get-d3d12.ps1) in a D3D12 folder beside victory.exe. A current graphics driver is needed too.",
-        model.HighestShaderModel.0,
-        if root_ok { "made" } else { "refused" }
-    );
-    tracing::error!("{text}");
-    println!("{text}");
-    std::process::exit(3);
-}
-
-fn root_with_direct_heaps(device: &ID3D12Device) -> bool {
-    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
-        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
-                ..Default::default()
-            },
-        },
-    };
-    // SAFETY: the description lives through the calls; the blob is read in
-    // full before it is released.
-    unsafe {
-        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-        if D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).is_err() {
-            return false;
-        }
-        let Some(blob) = blob else { return false };
-        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device.CreateRootSignature::<ID3D12RootSignature>(0, bytes).is_ok()
-    }
-}
-
-/// A window of the given client size, owned by its own message thread.
-fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("victory-window".into())
-        .spawn(move || {
-            let made = make_window(width, height);
-            let ok = made.is_ok();
-            let _ = sender.send(made.map(|h| h.0 as usize));
-            if ok {
-                pump();
-            }
-        })
-        .map_err(|_| windows::core::Error::empty())?;
-    let hwnd = receiver
-        .recv()
-        .map_err(|_| windows::core::Error::empty())??;
-    Ok(HWND(hwnd as *mut _))
-}
-
-extern "system" fn window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // SAFETY: the default handling for our window.
-    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
-}
-
-fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VIctory");
-    // SAFETY: registers our class once and creates a window of it.
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            lpszClassName: CLASS,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            ..Default::default()
-        };
-        RegisterClassExW(&class);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
-        };
-        AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            CLASS,
-            w!("VIctory"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )
-    }
-}
-
-fn pump() {
-    let mut message = MSG::default();
-    // SAFETY: the standard message loop of this thread's window.
-    unsafe {
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-}
+#[path = "host/window.rs"]
+mod win;
+#[allow(unused_imports)]
+pub(crate) use win::*;
 
 #[cfg(test)]
-mod trail {
-    /// The trail keeps the newest things, and the report made when the
-    /// host device is removed says them and the pipeline library's state
-    /// (no card is asked for any of it).
-    #[test]
-    fn the_removal_report_says_the_newest_things_done() {
-        for n in 0..super::TRAIL_MOST + 5 {
-            super::trail(|| format!("thing {n} done"));
-        }
-        let text = super::removal_context();
-        assert!(text.contains("the submitting thread was"));
-        assert!(text.contains("pipeline library: no call running"));
-        assert!(text.contains(&format!("thing {} done", super::TRAIL_MOST + 4)));
-        assert!(!text.contains("thing 4 done"), "the oldest entries are dropped");
-    }
-}
-
-#[cfg(test)]
-mod spare {
-    use super::Spare;
-
-    /// Kept things come back by size, the last given first, and nothing is
-    /// kept past the limit.
-    #[test]
-    fn kept_things_come_back_by_size_within_the_limit() {
-        let mut spare: Spare<u32> = Spare::new();
-        assert_eq!(spare.take(4), None);
-        assert_eq!(spare.give(1, 4, 10), None);
-        assert_eq!(spare.give(2, 1, 10), None);
-        assert_eq!(spare.give(3, 4, 10), None);
-        assert_eq!(spare.bytes, 9);
-        // Past the limit: handed back, nothing changes.
-        assert_eq!(spare.give(4, 4, 10), Some(4));
-        assert_eq!(spare.bytes, 9);
-        assert_eq!(spare.take(2), None, "no thing of that size");
-        assert_eq!(spare.take(4), Some(3));
-        assert_eq!(spare.take(4), Some(1));
-        assert_eq!(spare.take(4), None);
-        assert_eq!(spare.take(1), Some(2));
-        assert_eq!(spare.bytes, 0);
-        assert!(spare.kept.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod list_upload_tests {
-    use super::{LIST_UPLOAD_POOL, LIST_UPLOAD_POOL_LIMIT, give_list_uploads, take_list_upload};
-    use windows::core::Interface;
-
-    #[test]
-    fn list_upload_pool_recycles_sole_refs_and_respects_budget() {
-        let Some(host) = super::host() else { return };
-        // Clear any leftover entries from other tests in this process.
-        {
-            let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            pool.0.clear();
-            pool.1 = 0;
-        }
-        // Sole reference returns to pool and is recycled for matching size/kind.
-        let u = take_list_upload(host, 200 << 10, false).expect("list upload");
-        assert_eq!(u.size, 256 << 10);
-        let raw = u.buffer.as_raw();
-        give_list_uploads(vec![u]);
-        let recycled = take_list_upload(host, 200 << 10, false).expect("recycled upload");
-        assert_eq!(recycled.buffer.as_raw(), raw);
-        drop(recycled);
-
-        // Extra reference prevents recycling so shared mappings cannot be aliased.
-        let held = take_list_upload(host, 512 << 10, true).expect("shared list upload");
-        let held_raw = held.buffer.as_raw();
-        let extra = held.buffer.clone();
-        give_list_uploads(vec![held]);
-        {
-            let pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(pool.0.iter().all(|x| x.buffer.as_raw() != held_raw));
-        }
-        drop(extra);
-
-        // Returning buffers beyond LIST_UPLOAD_POOL_LIMIT stays bounded.
-        let mut many = Vec::new();
-        for _ in 0..5 {
-            many.push(take_list_upload(host, LIST_UPLOAD_MAX_TEST, false).expect("16 MiB upload"));
-        }
-        give_list_uploads(many);
-        {
-            let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(pool.1 <= LIST_UPLOAD_POOL_LIMIT);
-            pool.0.clear();
-            pool.1 = 0;
-        }
-    }
-
-    const LIST_UPLOAD_MAX_TEST: u64 = 16 << 20;
-}
-
-#[cfg(test)]
-mod refresh_tests {
-    use super::Batch;
-    use crate::shadow::Shadow;
-    use std::sync::Arc;
-    use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE,
-        VirtualAlloc,
-    };
-
-    const PAGE: usize = 64 << 10;
-    const MEM_WRITE_WATCH: u32 = 0x20_0000;
-
-    /// Title memory for the tests (never given back: copies of it stay in
-    /// the guards): write-watched, or a view of a section.
-    fn title(len: usize, view: bool) -> usize {
-        // SAFETY: plain allocations.
-        let at = unsafe {
-            if view {
-                let section =
-                    CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
-                let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
-                // As the runtime tells of it.
-                crate::title_memory_section(section as usize, len as u64, true);
-                crate::title_memory_remapped(at, len);
-                crate::title_memory_view(at, len, section as usize, 0);
-                at
-            } else {
-                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize
-            }
-        };
-        assert_ne!(at, 0);
-        at
-    }
-
-    /// Title memory of `blocks` pages in a placeholder, one view to a page,
-    /// and every fourth page not there: as a title that streams has it.
-    fn with_holes(blocks: usize) -> usize {
-        use windows_sys::Win32::System::Memory::{
-            MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS,
-            VirtualAlloc2, VirtualFree,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        // SAFETY: a placeholder and a section of our own.
-        unsafe {
-            let at = VirtualAlloc2(
-                GetCurrentProcess(),
-                std::ptr::null(),
-                blocks * PAGE,
-                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-                PAGE_NOACCESS,
-                std::ptr::null_mut(),
-                0,
-            ) as usize;
-            assert_ne!(at, 0);
-            let len = blocks * PAGE;
-            let section =
-                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, (len >> 32) as u32, len as u32, std::ptr::null());
-            for block in (0..blocks).filter(|b| b % 4 != 3) {
-                let to = at + block * PAGE;
-                VirtualFree(to as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-                let view = MapViewOfFile3(
-                    section,
-                    GetCurrentProcess(),
-                    to as *const _,
-                    (block * PAGE) as u64,
-                    PAGE,
-                    MEM_REPLACE_PLACEHOLDER,
-                    PAGE_READWRITE,
-                    std::ptr::null_mut(),
-                    0,
-                );
-                assert_eq!(view.Value as usize, to);
-                crate::title_memory_remapped(to, PAGE);
-            }
-            at
-        }
-    }
-
-    fn memory(len: usize) -> *mut u8 {
-        // SAFETY: a plain allocation.
-        unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast() }
-    }
-
-    struct Random(u64);
-
-    impl Random {
-        fn below(&mut self, n: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 >> 11) as usize % n
-        }
-    }
-
-    /// One submission's asking at a time in this test process, as in the
-    /// layer (one thread prepares them): taken by [`submission`] and by the
-    /// tests that ask as a submission does themselves. (Without it, one
-    /// test's asking ended another's while a third thread of that one was
-    /// refreshing: 4 of 40 runs of these tests with `watch::`'s left a copy
-    /// behind, with every hold of pages, 1 of 40 holding all memory; none
-    /// in 60 of the test alone.)
-    fn one_submission() -> std::sync::MutexGuard<'static, ()> {
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        ONE.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Prepares as a submission does: one asking for all the ranges, the
-    /// refreshes in several flushes, the asking's end.
-    fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
-        let _one = one_submission();
-        let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
-        crate::watch::ask_once(&asked);
-        let mut batch = Batch::default();
-        for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
-            for (shadow, at, len) in part {
-                batch.add(shadow, *at, *len);
-            }
-            batch.flush();
-        }
-        crate::watch::ask_once_end();
-    }
-
-    /// Whatever is written where, by the title or by us, and whichever
-    /// copies (of both kinds of memory, over one another, none on a page
-    /// line) are refreshed in which ranges: a refreshed range holds what
-    /// title memory holds.
-    #[test]
-    fn refreshed_ranges_hold_title_memory() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        // SAFETY (all blocks): title memory and copies of the test's own,
-        // written by this thread and, in `Batch::flush`, by the threads that
-        // refresh, which are done when it returns.
-        let mut random = Random(0x1234_5678_9ABC_DEF1);
-        const LEN: usize = 24 * PAGE;
-        let regions = [title(LEN, false), title(LEN, true)];
-        let mut copies = Vec::new();
-        for &region in &regions {
-            for (from, to) in [(0, LEN), (100, LEN - 5000), (3 * PAGE + 777, 9 * PAGE + 10), (8 * PAGE, 8 * PAGE + 300), (PAGE, 20 * PAGE)] {
-                let data = memory(to - from);
-                copies.push((Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data));
-            }
-        }
-        let byte = |at: usize| unsafe { (at as *const u8).read_volatile() };
-        for round in 0..600 {
-            for _ in 0..random.below(4) {
-                let at = regions[random.below(2)] + random.below(LEN - 64);
-                let n = 1 + random.below(60);
-                if random.below(3) == 0 {
-                    // What shaders wrote.
-                    let was: Vec<u8> = (0..n).map(|i| byte(at + i)).collect();
-                    let now: Vec<u8> = was.iter().map(|b| if random.below(2) == 0 { *b } else { random.below(256) as u8 }).collect();
-                    Shadow::put(at, &was, &now);
-                    assert!(now.iter().enumerate().all(|(i, &b)| byte(at + i) == b), "not put");
-                    continue;
-                }
-                for i in 0..n {
-                    unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
-                }
-            }
-            let mut ranges = Vec::new();
-            for (shadow, _) in &copies {
-                if random.below(3) == 0 {
-                    continue;
-                }
-                let (start, len) = shadow.span();
-                let (start, len) = (start as usize, len as usize);
-                // Often the range of the time before, as a list's is.
-                let from = if random.below(2) == 0 { 0 } else { random.below(len) };
-                let n = if random.below(2) == 0 { len - from } else { 1 + random.below(len - from) };
-                ranges.push((shadow.clone(), start + from, n));
-            }
-            if ranges.is_empty() {
-                continue;
-            }
-            let flushes = 1 + random.below(3);
-            submission(&ranges, flushes);
-            for (shadow, at, n) in &ranges {
-                let data = copies.iter().find(|c| Arc::ptr_eq(&c.0, shadow)).unwrap().1;
-                let start = shadow.span().0 as usize;
-                let same = unsafe {
-                    std::slice::from_raw_parts(*at as *const u8, *n) == std::slice::from_raw_parts(data.add(at - start), *n)
-                };
-                assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}", byte(*at));
-            }
-        }
-    }
-
-    /// A submission's asking beside other threads' askings, as the heaps'
-    /// thread and the helpers' texture refreshes ask while one is prepared:
-    /// copies of the same title memory refreshed by a submission on one
-    /// thread and one range at a time on another, while a third asks about
-    /// other memory without end. Whatever was written before a round, every
-    /// copy holds what title memory holds after it (an asking that forgot
-    /// pages another had not yet noted would leave one of them behind).
-    #[test]
-    fn askings_of_other_threads_beside_a_submission() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        const LEN: usize = 32 * PAGE;
-        let mut random = Random(0x2468_1357_ACE0_BDF9);
-        let regions = [title(LEN, false), title(LEN, true)];
-        let elsewhere = title(LEN, false);
-        // SAFETY: the test's own memory.
-        unsafe {
-            for r in regions.into_iter().chain([elsewhere]) {
-                std::ptr::write_bytes(r as *mut u8, 1, LEN);
-            }
-        }
-        // The submission's copies, and the other thread's over the same
-        // memory, cut elsewhere.
-        let cut = |spans: &[(usize, usize)]| -> Vec<(Arc<Shadow>, *mut u8, usize, usize)> {
-            regions
-                .iter()
-                .flat_map(|&region| {
-                    spans.iter().map(move |&(from, to)| {
-                        let data = memory(to - from);
-                        (Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data, region + from, to - from)
-                    })
-                })
-                .collect()
-        };
-        let ours = cut(&(0..8).map(|i| (i * 4 * PAGE, (i + 1) * 4 * PAGE)).collect::<Vec<_>>());
-        let theirs = cut(&[(100, 6 * PAGE + 9), (6 * PAGE + 9, 19 * PAGE), (19 * PAGE, LEN - 3), (3 * PAGE, 4 * PAGE + 1)]);
-        let ranges: Vec<(Arc<Shadow>, usize, usize)> = ours.iter().map(|c| (c.0.clone(), c.2, c.3)).collect();
-        let same = |c: &(Arc<Shadow>, *mut u8, usize, usize)| unsafe {
-            std::slice::from_raw_parts(c.2 as *const u8, c.3) == std::slice::from_raw_parts(c.1, c.3)
-        };
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        // Told to stop however the rounds end (a failed one too: the scope
-        // would wait for it without end).
-        struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for Stop<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        const ROUNDS: usize = 300;
-        // (Raw pointers are the test's own memory, used by one thread at a time.)
-        struct Sent<T>(T);
-        unsafe impl<T> Send for Sent<T> {}
-        unsafe impl<T> Sync for Sent<T> {}
-        let theirs = Sent(theirs);
-        std::thread::scope(|s| {
-            // Without end, about memory no copy here holds.
-            s.spawn(|| {
-                let mut n = 0usize;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let at = elsewhere + (n * 7 % 31) * PAGE;
-                    // SAFETY: the test's own memory.
-                    unsafe { (at as *mut u8).write_volatile(n as u8) };
-                    let _ = crate::watch::writes(at, at + PAGE, false);
-                    n += 1;
-                }
-            });
-            let _stop = Stop(&stop);
-            for round in 0..ROUNDS {
-                for _ in 0..1 + random.below(8) {
-                    let at = regions[random.below(2)] + random.below(LEN - 64);
-                    for i in 0..1 + random.below(60) {
-                        // SAFETY: the test's own memory.
-                        unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
-                    }
-                }
-                // One range at a time on another thread, beside the submission.
-                std::thread::scope(|s| {
-                    let theirs = &theirs;
-                    s.spawn(move || {
-                        for c in &theirs.0 {
-                            c.0.update(c.2, c.3);
-                        }
-                    });
-                    submission(&ranges, 1 + random.below(3));
-                });
-                for c in &ours {
-                    assert!(same(c), "round {round}: a copy the submission refreshed at {:#x}+{:#x} differs", c.2, c.3);
-                }
-                for c in &theirs.0 {
-                    assert!(same(c), "round {round}: a copy refreshed beside it at {:#x}+{:#x} differs", c.2, c.3);
-                }
-            }
-        });
-    }
-
-    /// A copy in the card's memory, with the card's side and the sends to it
-    /// played by the test.
-    struct Carded {
-        shadow: Arc<Shadow>,
-        data: usize,
-        start: usize,
-        len: usize,
-        /// The last send, the last send every fetch to come is behind, and
-        /// the card's bytes: the queue's order is the order it is locked in.
-        card: std::sync::Mutex<(u64, u64, Vec<u8>)>,
-        /// Whether a flight that writes it has not landed.
-        flying: std::sync::atomic::AtomicBool,
-        /// The dword of each eight its shaders write.
-        class: usize,
-    }
-
-    impl Carded {
-        fn new(start: usize, len: usize, class: usize) -> Carded {
-            let data = memory(len);
-            Carded {
-                shadow: Shadow::unbacked(start as u64, data, len as u64, true),
-                data: data as usize,
-                start,
-                len,
-                card: std::sync::Mutex::new((0, 0, vec![0; len])),
-                flying: std::sync::atomic::AtomicBool::new(false),
-                class,
-            }
-        }
-
-        /// What changed on the CPU's side goes up.
-        fn send(&self) {
-            let mut card = self.card.lock().unwrap();
-            card.0 += 1;
-            let (number, merged) = (card.0, card.1);
-            for (a, b) in self.shadow.send_up(number, merged) {
-                // SAFETY: the copy's bytes; nothing writes those that are to
-                // go up.
-                unsafe { std::ptr::copy_nonoverlapping((self.data + a) as *const u8, card.2[a..b].as_mut_ptr(), b - a) };
-            }
-        }
-    }
-
-    /// Everything at once: the title writes its memory on two threads, the
-    /// submitting thread puts its bytes in under shader writes
-    /// (`Shadow::merge_under_writes`), refreshes copies that overlap (two in
-    /// the card's memory, one not), sends up what changed and declares what
-    /// the next flight's shaders write, and what flights wrote is landed
-    /// meanwhile (`crate::land`, beside the guards). When all of it stands
-    /// still and the copies are refreshed once more, each of them, and the
-    /// card's side of those that have one, hold what title memory holds, and
-    /// title memory what was written last.
-    ///
-    /// Into the first copy shaders write besides through a view nobody
-    /// declared, words the title does not write: nothing that goes up ever
-    /// puts an older value over those.
-    ///
-    /// (It fails in the first rounds if `landed_beside` notes nothing, or
-    /// only takes the block out of the guards' clean ones and leaves its bit,
-    /// or if a fault leaves the bit; in some thousand rounds,
-    /// `VICTORY_TEST_ROUNDS`, if what is landed is noted before it is in.)
-    #[test]
-    fn landings_title_writes_and_light_refreshes_at_once() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-        assert!(crate::safecopy::on());
-        const LEN: usize = 24 * PAGE;
-        let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
-        let region = title(LEN, true);
-        let dword = |at: usize| unsafe { &*((region + at) as *const AtomicU32) };
-        let carded = [Carded::new(region, LEN, 3), Carded::new(region + 4 * PAGE + 1000, LEN - 6 * PAGE - 4, 5)];
-        let plain = {
-            let (start, len) = (region + 700, LEN - 9000);
-            let data = memory(len);
-            (Shadow::unbacked(start as u64, data, len as u64, false), start, len, data as usize)
-        };
-        // What was last written so, by offset.
-        let mut undeclared = std::collections::HashMap::new();
-        let exact = std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
-        let stop = AtomicBool::new(false);
-        // Also when an assertion fails on one of the threads.
-        struct Stop<'a>(&'a AtomicBool);
-        impl Drop for Stop<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-        // Held shared by who writes title memory, alone while it is looked at.
-        let still = std::sync::RwLock::new(());
-        let (fly, flights) = std::sync::mpsc::channel::<(usize, Vec<(usize, usize)>, u32)>();
-        std::thread::scope(|s| {
-            for t in 0..2usize {
-                let (stop, still) = (&stop, &still);
-                s.spawn(move || {
-                    let mut random = Random(0x7777_1234_0000_0001 + t as u64 * 0x1111);
-                    let mut value = 0u32;
-                    while !stop.load(Ordering::Relaxed) {
-                        {
-                            let _moving = still.read().unwrap();
-                            for _ in 0..3 {
-                                value += 1;
-                                // Of each eight dwords, one a thread.
-                                let at = random.below(LEN / 32) * 32 + 4 * (1 + t);
-                                dword(at).store(value, Ordering::Relaxed);
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_micros(20));
-                    }
-                });
-            }
-            // Lands flights.
-            {
-                let (carded, stop) = (&carded, &stop);
-                s.spawn(move || {
-                    let _stop = Stop(stop);
-                    while let Ok((which, ranges, value)) = flights.recv() {
-                        let c = &carded[which];
-                        // Fetched: the card's bytes, behind every send so far.
-                        let (after, now) = {
-                            let card = c.card.lock().unwrap();
-                            (card.0, card.2.clone())
-                        };
-                        // By piece: 64 KiB of title memory.
-                        let mut pieces = Vec::new();
-                        for &(from, to) in &ranges {
-                            let mut at = from;
-                            while at < to {
-                                let next = ((c.start + at) / PAGE * PAGE + PAGE - c.start).min(to);
-                                pieces.push((at, next, now.as_ptr() as usize + at));
-                                at = next;
-                            }
-                        }
-                        let parts: Vec<_> = pieces.chunks(3).collect();
-                        crate::land::each(parts.len(), &|i| {
-                            let mut notes = crate::land::Notes::default();
-                            // SAFETY: the bytes of `now`; each piece once.
-                            unsafe { c.shadow.land_card(parts[i], after, &mut notes) };
-                            notes.flush();
-                        });
-                        for &(from, to) in &ranges {
-                            for at in (from..to).filter(|at| (c.start - region + at) % 32 == 4 * c.class) {
-                                // (The next fetch may have brought more.)
-                                assert!(dword(c.start - region + at).load(Ordering::Relaxed) >= value, "not landed");
-                            }
-                        }
-                        let done: Vec<_> = ranges.iter().map(|&(a, b)| (c.start + a, c.start + b)).collect();
-                        c.shadow.copy_back_done(&done);
-                        c.card.lock().unwrap().1 = after;
-                        c.flying.store(false, Ordering::Release);
-                    }
-                });
-            }
-            let _stop = Stop(&stop);
-            let mut random = Random(0xABCD_EF01_2345_6789);
-            let check = |round: usize, random: &mut Random, quiet: bool| {
-                for c in &carded {
-                    if c.shadow.writes_pending() {
-                        let mut runs = usize::MAX;
-                        assert!(!c.shadow.merge_under_writes(c.start, c.len, &mut runs), "round {round}");
-                    }
-                }
-                let mut ranges = Vec::new();
-                for (shadow, start, len) in
-                    carded.iter().map(|c| (&c.shadow, c.start, c.len)).chain([(&plain.0, plain.1, plain.2)])
-                {
-                    // All of it, or a part; often the same part.
-                    let (from, n) = match random.below(3) {
-                        _ if quiet => (0, len),
-                        0 => (0, len),
-                        1 => (len / 3 / 4 * 4, len / 2 / 4 * 4),
-                        _ => {
-                            let from = random.below(len / 4) * 4;
-                            (from, (4 + random.below((len - from) / 4) * 4).min(len - from))
-                        }
-                    };
-                    ranges.push((shadow.clone(), start + from, n));
-                }
-                submission(&ranges, 1 + random.below(3));
-                carded.iter().for_each(Carded::send);
-            };
-            let mut value = 1u32;
-            for round in 0..rounds {
-                check(round, &mut random, false);
-                if exact {
-                    let c = &carded[0];
-                    let mut card = c.card.lock().unwrap();
-                    for _ in 0..40 {
-                        value += 1;
-                        let at = random.below(LEN / 32) * 32 + 4 * 6;
-                        card.2[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                        undeclared.insert(at, value);
-                    }
-                }
-                // The flight of this submission: its shaders' writes.
-                for (which, c) in carded.iter().enumerate() {
-                    if c.flying.swap(true, Ordering::Acquire) {
-                        continue;
-                    }
-                    value += 1;
-                    let mut ranges: Vec<(usize, usize)> = Vec::new();
-                    let first = random.below(6) * PAGE / 2;
-                    for k in 0..2 {
-                        let from = first + k * 9 * PAGE + 4 * random.below(9000);
-                        let to = (from + 4 * (1 + random.below(7 * PAGE / 4))).min(c.len);
-                        if from < to {
-                            ranges.push((from, to));
-                        }
-                    }
-                    for &(from, to) in &ranges {
-                        c.shadow.writing(c.start + from, to - from);
-                    }
-                    {
-                        let mut card = c.card.lock().unwrap();
-                        for &(from, to) in &ranges {
-                            for at in (from..to).filter(|at| (c.start - region + at) % 32 == 4 * c.class) {
-                                card.2[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                            }
-                        }
-                    }
-                    fly.send((which, ranges, value)).unwrap();
-                }
-                if round % 20 != 19 {
-                    continue;
-                }
-                // Still: no flight in the air, no title write.
-                let _still = still.write().unwrap();
-                while carded.iter().any(|c| c.flying.load(Ordering::Acquire)) {
-                    assert!(!stop.load(Ordering::Relaxed), "the landing thread failed");
-                    std::thread::yield_now();
-                }
-                check(round, &mut random, true);
-                // SAFETY: the test's own memory, written by nobody now.
-                let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
-                let first = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
-                for c in &carded {
-                    let (held, there) = (bytes(c.data, c.len), bytes(c.start, c.len));
-                    assert_eq!(first(held, there), None, "round {round}: a card copy's CPU side (class {})", c.class);
-                    let card = c.card.lock().unwrap();
-                    let mut side = card.2.clone();
-                    if c.class == carded[0].class {
-                        // (They may have been landed meanwhile, by a flight
-                        // that declared their range, and may not.)
-                        for (&at, &value) in &undeclared {
-                            let on_card = u32::from_le_bytes(side[at..at + 4].try_into().unwrap());
-                            assert_eq!(on_card, value, "round {round}: an older value at {at:#x}");
-                            side[at..at + 4].copy_from_slice(&there[at..at + 4]);
-                        }
-                    }
-                    assert_eq!(first(&side, there), None, "round {round}: a card copy's card side (class {})", c.class);
-                }
-                assert_eq!(first(bytes(plain.3, plain.2), bytes(plain.1, plain.2)), None, "round {round}: the other copy");
-            }
-            drop(fly);
-        });
-    }
-
-    /// The title's bytes put in under shader writes, for a copy of 174 MB
-    /// whose shader writes were declared as 40 ranges that overlap, with 12
-    /// pages written since. Run with `--ignored --nocapture`, and with
-    /// `VICTORY_LIGHT_REFRESH=0` for the way it was.
-    #[test]
-    #[ignore]
-    fn bytes_under_overlapping_ranges() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        const BIG: usize = 174 << 20;
-        let big = title(BIG, true);
-        // SAFETY (both): the test's own memory.
-        unsafe { std::ptr::write_bytes(big as *mut u8, 1, BIG) };
-        let copy = Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true);
-        copy.update(big, BIG);
-        copy.take_dirty();
-        for i in 0..40 {
-            copy.writing(big + i * 5920, BIG - i * 5920);
-        }
-        let mut best = f64::MAX;
-        for round in 0..30 {
-            for i in 0..12 {
-                unsafe { ((big + (i * 211 + round) % 2700 * PAGE + 64) as *mut u8).write_volatile(round as u8) };
-            }
-            let started = std::time::Instant::now();
-            let mut runs = usize::MAX;
-            assert!(!copy.merge_under_writes(big, BIG, &mut runs));
-            best = best.min(started.elapsed().as_secs_f64() * 1e3);
-            copy.take_dirty();
-        }
-        println!("VICTORY_LIGHT_REFRESH {}: best {best:.3} ms", crate::watch::light());
-    }
-
-    /// A range nothing wrote is known to be as it was, at its ends too, and
-    /// is so no more once something wrote it.
-    #[test]
-    fn unchanged_ranges_are_known() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        for view in [false, true] {
-            let region = title(8 * PAGE, view);
-            // (A page read for the first time counts as written.)
-            // SAFETY: the test's own memory.
-            unsafe { std::ptr::write_bytes(region as *mut u8, 1, 8 * PAGE) };
-            let data = memory(8 * PAGE);
-            let copy = Shadow::unbacked(region as u64, data, (8 * PAGE) as u64, false);
-            // Ends in the middle of pages.
-            let (at, len) = (region + 500, 5 * PAGE);
-            let look = |expected: bool, what: &str| {
-                let _one = one_submission();
-                // The submission's one asking, which takes two ranges. (Again
-                // if a submission of another test ended it.)
-                let mut known = false;
-                for _ in 0..100 {
-                    crate::watch::ask_once(&[(at, at + len), (region + 7 * PAGE, region + 8 * PAGE)]);
-                    known = copy.nothing_new(at, len);
-                    if known || !expected {
-                        break;
-                    }
-                }
-                assert_eq!(known, expected, "view {view}: {what}");
-                let copied = copy.update(at, len);
-                crate::watch::ask_once_end();
-                copied
-            };
-            assert_eq!(look(false, "never taken"), len);
-            assert_eq!(look(true, "taken"), 0);
-            assert_eq!(look(true, "taken"), 0);
-            // SAFETY: the test's own memory.
-            unsafe { ((region + 600) as *mut u8).write_volatile(1) };
-            // (The kernel names the 4 KiB, the guards only the block.)
-            assert_eq!(look(false, "written at its end"), if view { PAGE } else { 4096 } - 500);
-            assert_eq!(look(true, "taken again"), 0);
-            // Outside the range, on its last page.
-            // SAFETY: as above.
-            unsafe { ((region + 5 * PAGE + 600) as *mut u8).write_volatile(1) };
-            assert_eq!(look(false, "written on its last page"), 500);
-            // A longer range was never taken whole.
-            assert!(!copy.nothing_new(region, 6 * PAGE));
-        }
-    }
-
-    /// Of a copy in the card's memory only the dwords title memory changed go
-    /// up, and none beside them, not even between two in 64 bytes; a page
-    /// never taken goes up whole.
-    #[test]
-    fn only_what_differs_goes_up() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        let region = title(4 * PAGE, true);
-        let data = memory(4 * PAGE);
-        let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
-        copy.update(region, 4 * PAGE);
-        assert_eq!(copy.take_dirty(), [(0, 4 * PAGE)], "all of it, though zeros are no change");
-        // What the relay does: shader writes into title memory, and into the
-        // CPU's side.
-        crate::watch::landing(region + PAGE + 640, 64);
-        // SAFETY: the test's own memory.
-        unsafe {
-            std::ptr::write_bytes((region + PAGE + 640) as *mut u8, 7, 64);
-            std::ptr::write_bytes(data.add(PAGE + 640), 7, 64);
-        }
-        copy.update(region, 4 * PAGE);
-        let again = copy.take_dirty();
-        // SAFETY: as above.
-        unsafe {
-            ((region + 2 * PAGE + 129) as *mut u8).write_volatile(9);
-            ((region + 2 * PAGE + 136) as *mut u32).write_volatile(9);
-            ((region + 2 * PAGE + 140) as *mut u32).write_volatile(9);
-            // The value that was there.
-            ((region + 2 * PAGE + 132) as *mut u32).write_volatile(0);
-        }
-        copy.update(region, 4 * PAGE);
-        let written = copy.take_dirty();
-        if std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0") {
-            assert_eq!(again, []);
-            assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
-        } else {
-            assert_eq!(again, [(PAGE, 2 * PAGE)]);
-            assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
-        }
-        // SAFETY: as above.
-        assert_eq!(unsafe { data.add(2 * PAGE + 129).read() }, 9);
-    }
-
-    /// A copy in the card's memory whose shader writes are left on the card
-    /// (`VICTORY_CARD_WORDS_KEPT`): of a page the title writes, the dwords it
-    /// changed go up and none beside them, so what a shader wrote in the same
-    /// page stays; also of a page never taken before. A part written with the
-    /// values it held (a reset of a count) goes up whole.
-    #[test]
-    fn a_copy_that_keeps_the_card_s_words_sends_what_the_title_changed() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        let region = title(4 * PAGE, true);
-        let data = memory(4 * PAGE);
-        let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
-        copy.update(region, 4 * PAGE);
-        copy.take_dirty();
-        copy.mark_card_words_kept();
-        // SAFETY (all): the test's own memory.
-        unsafe { ((region + 2 * PAGE + 136) as *mut u32).write_volatile(9) };
-        copy.update(region, 4 * PAGE);
-        assert_eq!(copy.take_dirty(), [(2 * PAGE + 136, 2 * PAGE + 140)]);
-        unsafe { ((region + 2 * PAGE + 136) as *mut u32).write_volatile(9) };
-        copy.update(region, 4 * PAGE);
-        let reset = copy.take_dirty();
-        assert!(
-            reset.iter().any(|&(a, b)| a <= 2 * PAGE + 136 && 2 * PAGE + 140 <= b && b - a >= 4096),
-            "written with the value it held, a reset: the part goes up whole ({reset:?})"
-        );
-        assert_eq!(unsafe { data.add(2 * PAGE + 136).cast::<u32>().read() }, 9);
-        // Marked before anything of it was taken: its two sides are zeros
-        // alike, and the title's one dword is all that differs.
-        let region = title(4 * PAGE, true);
-        let data = memory(4 * PAGE);
-        let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
-        copy.mark_card_words_kept();
-        unsafe { ((region + PAGE + 68) as *mut u32).write_volatile(5) };
-        copy.update(region, 4 * PAGE);
-        assert_eq!(copy.take_dirty(), [(PAGE + 68, PAGE + 72)], "not the whole page, nor the pages never written");
-    }
-
-    /// Of a marked copy over write-watched memory, a page written with no
-    /// dword changed goes up whole (a reset reaches the card), and a page
-    /// with a changed dword goes by its dwords. With the light refresh on
-    /// (the default) this memory is guarded by the layer after its first
-    /// asking; a reset is decided page by page or by the 4 KiB part, whichever
-    /// the asking gives in that run (`shadow::Taken::Pages` or `Taken::Parts`).
-    /// Part by part alone is `shadow`'s a_reset_in_a_kernel_part_goes_up_whole.
-    #[test]
-    fn a_reset_in_a_page_with_no_change_goes_up_whole() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        let region = title(4 * PAGE, false);
-        let data = memory(4 * PAGE);
-        let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
-        copy.update(region, 4 * PAGE);
-        copy.take_dirty();
-        copy.mark_card_words_kept();
-        // The first asking after the copy is marked goes by changed dwords
-        // alone (no page whole: the guard's first answer names every page
-        // written); the reset rule is for the askings after it.
-        copy.update(region, 4 * PAGE);
-        assert!(copy.take_dirty().is_empty(), "nothing changed, nothing sent on the first asking");
-        // SAFETY (all): the test's own memory.
-        unsafe {
-            ((region + 2 * PAGE + 136) as *mut u32).write_volatile(9);
-            ((region + PAGE + 8) as *mut u32).write_volatile(0);
-        }
-        copy.update(region, 4 * PAGE);
-        let sent = copy.take_dirty();
-        let covers = |a: usize, b: usize| sent.iter().any(|&(x, y)| x <= a && b <= y);
-        assert!(covers(2 * PAGE + 136, 2 * PAGE + 140), "the changed dword ({sent:?})");
-        // Whole: the page where the layer guards it (Taken::Pages), or its 4 KiB part where the
-        // kernel named the parts (Taken::Parts; which one the asking gives depends on the run).
-        // Either way the reset reaches the card.
-        assert!(covers(PAGE, PAGE + 4096), "the part written with what it held, whole ({sent:?})");
-        assert!(!covers(2 * PAGE, 2 * PAGE + 4096), "not the page with the changed dword, whole ({sent:?})");
-        assert_eq!(unsafe { data.add(2 * PAGE + 136).cast::<u32>().read() }, 9);
-    }
-
-    /// What the rule cannot do: a word written with the value it held in
-    /// the same 4 KiB part as a changed one does not go up (the part goes by
-    /// its changed dwords). Kept as a test so that a change of it is seen.
-    #[test]
-    fn a_reset_beside_a_changed_dword_in_one_part_does_not_go_up() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        let region = title(4 * PAGE, false);
-        let data = memory(4 * PAGE);
-        let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
-        copy.update(region, 4 * PAGE);
-        copy.take_dirty();
-        copy.mark_card_words_kept();
-        // SAFETY (all): the test's own memory.
-        unsafe {
-            ((region + PAGE + 136) as *mut u32).write_volatile(9);
-            ((region + PAGE + 200) as *mut u32).write_volatile(0);
-        }
-        copy.update(region, 4 * PAGE);
-        let sent = copy.take_dirty();
-        assert!(sent.iter().any(|&(x, y)| x <= PAGE + 136 && PAGE + 140 <= y), "the changed dword ({sent:?})");
-        assert!(!sent.iter().any(|&(x, y)| x <= PAGE + 200 && PAGE + 204 <= y), "the reset beside it ({sent:?})");
-    }
-
-    /// The refreshes of a frame as run record-1 had them: 30 submissions, the
-    /// first with a copy for each of 4,400 ranges, the others with 60 and a
-    /// big copy that 55 landed pieces and 9 title writes opened, while a
-    /// thread lands what shaders wrote. Run with `--ignored --nocapture`,
-    /// and with `VICTORY_LIGHT_REFRESH=0` for the way it was.
-    #[test]
-    #[ignore]
-    fn frame_of_refreshes() {
-        let _one = crate::watch::test_books::one_at_a_time();
-        let mut random = Random(0x9876_5432_1234_5671);
-        const EACH: usize = 224 << 10;
-        const BIG: usize = 174 << 20;
-        let watched = title(3000 * EACH, false);
-        // `VICTORY_BENCH_HOLES=0`: views without holes.
-        let holes = std::env::var_os("VICTORY_BENCH_HOLES").is_none_or(|v| v != "0");
-        let views = if holes { with_holes(1400 * EACH / PAGE) } else { title(1400 * EACH, true) };
-        let there = |at: usize| !holes || (at - views) / PAGE % 4 != 3;
-        let big = title(BIG, true);
-        // SAFETY: the test's own memory.
-        unsafe {
-            std::ptr::write_bytes(watched as *mut u8, 1, 3000 * EACH);
-            for at in (views..views + 1400 * EACH).step_by(PAGE).filter(|&at| there(at)) {
-                std::ptr::write_bytes(at as *mut u8, 1, PAGE);
-            }
-            std::ptr::write_bytes(big as *mut u8, 1, BIG);
-        }
-        let mut small = Vec::new();
-        for i in 0..4400 {
-            let (start, at) = if i < 3000 { (watched, i * EACH) } else { (views, (i - 3000) * EACH) };
-            let data = memory(EACH);
-            // The range views read, not all of the copy.
-            small.push((Shadow::unbacked((start + at) as u64, data, EACH as u64, false), start + at + 4000, EACH - 9000));
-        }
-        let heap = (Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true), big, BIG);
-        // The same memory, as another copy: what is landed is landed through
-        // it, and the refreshes are of the first.
-        let lands = Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true);
-        let (mut best, mut asking) = ([f64::MAX; 2], [0f64; 2]);
-        let (mut sum, mut landing) = (0.0, 0.0);
-        const FRAMES: usize = 12;
-        for frame in 0..FRAMES {
-            let mut took = [0f64; 2];
-            for i in 0..30 {
-                // The title's writes, and the relay's beside the submission.
-                for _ in 0..9 {
-                    let at = views + random.below(1400 * EACH / 8) * 8;
-                    if there(at) {
-                        // SAFETY: the test's own memory.
-                        unsafe { (at as *mut u64).write_volatile(frame as u64) };
-                    }
-                }
-                for _ in 0..60 {
-                    let at = watched + random.below(3000 * EACH / 8) * 8;
-                    // SAFETY: the test's own memory.
-                    unsafe { (at as *mut u64).write_volatile(frame as u64) };
-                }
-                let first = random.below(BIG / PAGE - 60);
-                let lands = lands.clone();
-                let land = std::thread::spawn(move || {
-                    let now = vec![frame as u8 ^ i as u8 ^ 0x55; PAGE];
-                    let started = std::time::Instant::now();
-                    for pieces in (first..first + 55).collect::<Vec<_>>().chunks(4) {
-                        let pieces: Vec<_> =
-                            pieces.iter().map(|p| (p * PAGE + 8, (p + 1) * PAGE - 8, now.as_ptr() as usize)).collect();
-                        let mut notes = crate::land::Notes::default();
-                        // SAFETY: the bytes of `now`; nothing else lands here.
-                        unsafe { lands.land_card(&pieces, 0, &mut notes) };
-                        notes.flush();
-                    }
-                    started.elapsed().as_secs_f64() * 1e3
-                });
-                let ranges: Vec<(Arc<Shadow>, usize, usize)> = if i == 0 {
-                    small.iter().cloned().chain([heap.clone()]).collect()
-                } else {
-                    (0..60).map(|_| small[random.below(4400)].clone()).chain([heap.clone()]).collect()
-                };
-                let started = std::time::Instant::now();
-                submission(&ranges, 3);
-                took[usize::from(i != 0)] += started.elapsed().as_secs_f64() * 1e3;
-                let put = land.join().unwrap();
-                if frame >= 2 {
-                    landing += put;
-                }
-                heap.0.take_dirty();
-            }
-            if frame >= 2 {
-                sum += took[0] + took[1];
-                for k in 0..2 {
-                    best[k] = best[k].min(took[k]);
-                    asking[k] += took[k];
-                }
-            }
-        }
-        println!(
-            "VICTORY_LIGHT_REFRESH {}: a frame's refreshes {:.2} ms in the mean; the submission of all copies {:.2} (best {:.2}), the 29 \
-             others {:.2} (best {:.2}); the landing thread's puts {:.2}",
-            crate::watch::light(),
-            sum / (FRAMES - 2) as f64,
-            asking[0] / (FRAMES - 2) as f64,
-            best[0],
-            asking[1] / (FRAMES - 2) as f64,
-            best[1],
-            landing / (FRAMES - 2) as f64,
-        );
-        #[cfg(feature = "diagnostics")]
-        println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
-    }
-}
-
-#[cfg(test)]
-mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
-    use super::Batch;
-    use std::sync::Arc;
-
-    #[test]
-    fn a_texture_is_checked_once_per_submission() {
-        let mut batch = Batch::default();
-        let (a, b) = (Arc::new([0u8; 16]), Arc::new([0u8; 16]));
-        // The first list sampling each texture checks it ...
-        assert!(batch.texture_due(&a));
-        assert!(batch.texture_due(&b));
-        // ... later lists of the same submission do not.
-        assert!(!batch.texture_due(&a));
-        assert!(!batch.texture_due(&a.clone()));
-        assert!(!batch.texture_due(&b));
-    }
-
-    /// The spans of a list put first after the others were walked are those of one walk of all,
-    /// in the same order.
-    #[test]
-    fn spans_of_a_list_put_first_are_those_of_one_walk() {
-        use crate::shadow::Shadow;
-        let mut bytes = vec![0u8; 4096];
-        let copies: Vec<Arc<Shadow>> =
-            (0..5u64).map(|i| Shadow::unbacked(0x10_0000 * (i + 1), bytes.as_mut_ptr(), 0x1000, false)).collect();
-        let at = |i: usize, from: usize, len: usize| (&copies[i], 0x10_0000 * (i + 1) + from, len);
-        // The others: copies 0, 1, 0 again (wider), 2. The first list: 2 (wider), 3, 0, and one of its own.
-        let others = [at(0, 0x100, 0x10), at(1, 0, 0x40), at(0, 0x80, 0x20), at(0, 0x300, 0x10), at(2, 0x200, 0x20)];
-        let first = [at(2, 0x100, 0x400), at(3, 0, 8), at(0, 0, 4), at(4, 0x10, 0x10), at(3, 0x20, 8)];
-        let mut whole = Batch::default();
-        whole.copy_spans_steps(first.iter().copied().chain(others.iter().copied()));
-        let mut split = Batch::default();
-        split.copy_spans_steps(others.iter().copied());
-        let spans = |b: &Batch| b.spans.iter().map(|s| (Arc::as_ptr(&s.0) as usize, s.1, s.2)).collect::<Vec<_>>();
-        split.copy_spans_first_steps(first.iter().copied());
-        assert_eq!(spans(&split), spans(&whole));
-        assert_eq!(split.spans.len(), 5);
-        for (i, span) in split.spans.iter().enumerate() {
-            assert_eq!(split.spans_at.get(&(Arc::as_ptr(&span.0) as usize)), Some(&i));
-        }
-        assert_eq!(split.spans_at.len(), 5);
-        // Copy 0's span takes in all four of its refreshes, the first list's too.
-        let zero = split.spans.iter().find(|s| Arc::ptr_eq(&s.0, &copies[0])).unwrap();
-        assert_eq!((zero.1, zero.2), (0x10_0000, 0x10_0000 + 0x310));
-        // A next submission on the same room: the same again.
-        split.copy_spans(&[]);
-        split.copy_spans_steps(others.iter().copied());
-        split.copy_spans_first_steps(first.iter().copied());
-        assert_eq!(spans(&split), spans(&whole));
-        // (Never let go: there is no buffer to release.)
-        std::mem::forget((whole, split));
-        copies.into_iter().for_each(std::mem::forget);
-    }
-
-    #[test]
-    fn title_writes_make_textures_due_again() {
-        let mut batch = Batch::default();
-        let a = Arc::new(1u32);
-        assert!(batch.texture_due(&a));
-        assert!(!batch.texture_due(&a));
-        // A copy into title memory or work that may write it may have
-        // changed the texture's memory.
-        batch.title_written();
-        assert!(batch.texture_due(&a));
-        assert!(!batch.texture_due(&a));
-        // A fresh submission starts over.
-        let mut next = Batch::default();
-        assert!(next.texture_due(&a));
-    }
-
-    /// The hashing a submission does for textures in physical-page memory,
-    /// with every list checking the textures it samples (before) and with
-    /// each checked once (after). Run with
-    /// `cargo test --release -p victory-gpu -- --ignored --nocapture texture_checks`.
-    #[test]
-    #[ignore = "benchmark"]
-    fn texture_checks_per_submission() {
-        const TEXTURES: usize = 48;
-        const SIZE: usize = 4 << 20;
-        const LISTS: usize = 12;
-        let textures: Vec<Arc<Vec<u8>>> = (0..TEXTURES)
-            .map(|t| Arc::new((0..SIZE).map(|i| (i * 31 + t) as u8).collect()))
-            .collect();
-        let submit = |dedupe: bool| {
-            let mut batch = Batch::default();
-            let mut hashed = 0usize;
-            let started = std::time::Instant::now();
-            for _ in 0..LISTS {
-                for t in &textures {
-                    if !dedupe || batch.texture_due(t) {
-                        std::hint::black_box(blake3::hash(t));
-                        hashed += 1;
-                    }
-                }
-            }
-            (started.elapsed(), hashed)
-        };
-        submit(false); // warm up
-        let (before, n_before) = submit(false);
-        let (after, n_after) = submit(true);
-        assert_eq!((n_before, n_after), (TEXTURES * LISTS, TEXTURES));
-        println!(
-            "{LISTS} lists sampling {TEXTURES} textures of {} MiB: \
-             before {n_before} hashes in {before:?}, after {n_after} in {after:?} ({:.1}x)",
-            SIZE >> 20,
-            before.as_secs_f64() / after.as_secs_f64()
-        );
-    }
-
-    #[test]
-    fn vram_idle_ms_scales_with_pressure() {
-        let vram_idle_ms = |memory| super::vram_idle_for(memory, false);
-        let keeps = |memory| super::vram_idle_for(memory, true);
-        let gib = 1024 * 1024 * 1024;
-        assert_eq!(keeps(Some([100, 67, 0, 0])), 600_000);
-        assert_eq!(keeps(Some([100, 68, 0, 0])), 30_000);
-        assert_eq!(keeps(Some([100, 75, 0, 0])), 2_500);
-        assert_eq!(keeps(Some([100, 85, 0, 0])), 1_000);
-        assert_eq!(keeps(None), 5_000);
-        // Normal (< 75%)
-        assert_eq!(vram_idle_ms(Some([10 * gib, 0, 0, 0])), 5_000);
-        assert_eq!(vram_idle_ms(Some([10 * gib, 7 * gib, 0, 0])), 5_000);
-        assert_eq!(vram_idle_ms(Some([100, 74, 0, 0])), 5_000);
-        // Moderate (75%..85%)
-        assert_eq!(vram_idle_ms(Some([100, 75, 0, 0])), 2_500);
-        assert_eq!(vram_idle_ms(Some([100, 84, 0, 0])), 2_500);
-        // High (>= 85%, including over-budget)
-        assert_eq!(vram_idle_ms(Some([100, 85, 0, 0])), 1_000);
-        assert_eq!(vram_idle_ms(Some([10 * gib, 12 * gib, 0, 0])), 1_000);
-        // Missing or zero budget falls back to normal
-        assert_eq!(vram_idle_ms(None), 5_000);
-        assert_eq!(vram_idle_ms(Some([0, 100, 0, 0])), 5_000);
-    }
-
-    #[test]
-    fn textures_are_kept_while_the_card_has_room() {
-        use super::vram_keep;
-        let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down to 85 %.
-        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
-        assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
-        // Around a line of 93 % instead: kept under 91 %, down to 88 %.
-        use super::vram_keep_below;
-        assert_eq!(vram_keep_below(100 * gib, 90 * gib, 93 * gib).0, 600_000);
-        assert_eq!(vram_keep_below(100 * gib, 92 * gib, 93 * gib), (5_000, 4 * gib));
-        assert_eq!(vram_keep_below(100 * gib, 99 * gib, 93 * gib), (1_500, 11 * gib));
-    }
-
-    #[test]
-    fn ram_idle_ms_scales_with_pressure() {
-        let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
-        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
-        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
-        assert_eq!(super::ram_idle_for(None, true), 10_000);
-        let gib = 1024 * 1024 * 1024;
-        // Normal (>= 4 GiB)
-        assert_eq!(ram_idle_ms(Some(8 * gib)), 10_000);
-        assert_eq!(ram_idle_ms(Some(4 * gib)), 10_000);
-        // Moderate (2 GiB..4 GiB)
-        assert_eq!(ram_idle_ms(Some(4 * gib - 1)), 5_000);
-        assert_eq!(ram_idle_ms(Some(2 * gib)), 5_000);
-        // High (< 2 GiB)
-        assert_eq!(ram_idle_ms(Some(2 * gib - 1)), 2_000);
-        assert_eq!(ram_idle_ms(Some(0)), 2_000);
-        // Missing falls back to normal
-        assert_eq!(ram_idle_ms(None), 10_000);
-    }
-}
-
-#[cfg(test)]
-mod address_set_tests {
-    use super::*;
-
-    /// The scan it replaces.
-    fn not_among_by_scan(items: &[(usize, u32)], listed: &[usize]) -> Vec<(usize, u32)> {
-        items.iter().filter(|i| !listed.contains(&i.0)).copied().collect()
-    }
-
-    /// A small generator of mixed inputs: repeats, overlaps, addresses 16 apart as copies' are.
-    fn mixed(seed: u64, n: usize, spread: usize) -> Vec<usize> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                0x1_0000_0000 + ((x >> 33) as usize % spread) * 16
-            })
-            .collect()
-    }
-
-    #[test]
-    fn not_among_gives_what_the_scan_gave_in_the_same_order() {
-        for (seed, n, m, spread) in [(1, 0, 5, 10), (2, 7, 0, 10), (3, 50, 50, 40), (4, 300, 120, 200), (5, 1000, 1000, 5000)] {
-            let items: Vec<(usize, u32)> = mixed(seed, n, spread).into_iter().enumerate().map(|(k, a)| (a, k as u32)).collect();
-            let listed = mixed(seed + 100, m, spread);
-            let by_set = not_among(items.iter().copied(), listed.iter().copied(), |i| i.0);
-            assert_eq!(by_set, not_among_by_scan(&items, &listed), "seed {seed}");
-        }
-    }
-
-    #[test]
-    fn an_address_set_inserts_once() {
-        let mut s = AddressSet::default();
-        assert!(s.insert(0x1000));
-        assert!(!s.insert(0x1000));
-        assert!(s.contains(&0x1000) && !s.contains(&0x1010));
-    }
-
-    /// A bench by hand (`cargo test -p victory-gpu --lib address_set_tests::bench -- --ignored
-    /// --nocapture`): a submission's sizes, the scan against the set.
-    #[test]
-    #[ignore]
-    fn bench_not_among_against_the_scan() {
-        for n in [256usize, 2048, 8192] {
-            let items: Vec<(usize, u32)> = mixed(7, n, n * 4).into_iter().enumerate().map(|(k, a)| (a, k as u32)).collect();
-            let listed = mixed(8, n, n * 4);
-            let t0 = std::time::Instant::now();
-            let a = not_among_by_scan(&items, &listed);
-            let scan = t0.elapsed();
-            let t1 = std::time::Instant::now();
-            let b = not_among(items.iter().copied(), listed.iter().copied(), |i| i.0);
-            let set = t1.elapsed();
-            assert_eq!(a, b);
-            println!("{n} copies each: scan {scan:?}, set {set:?}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod batch_copy_tests {
-    use super::*;
-
-    #[test]
-    fn a_copy_that_continues_the_pending_one_joins_it_and_a_later_lists_counts() {
-        let mut batch = Batch::default();
-        assert!(!batch.join_copy((100, 200, 16)), "nothing pending");
-        batch.list_number = 1;
-        batch.copy = Some(((100, 200, 16), 1));
-        assert!(batch.join_copy((116, 216, 32)));
-        assert_eq!(batch.copy, Some(((100, 200, 48), 1)));
-        let before = COPIES_JOINED_ACROSS.load(Ordering::Relaxed);
-        batch.list_number = 2;
-        assert!(batch.join_copy((148, 248, 8)));
-        assert_eq!(batch.copy, Some(((100, 200, 56), 1)));
-        assert!(COPIES_JOINED_ACROSS.load(Ordering::Relaxed) > before, "joined across lists, counted");
-    }
-
-    #[test]
-    fn a_gap_or_an_overlap_keeps_the_pending_copy_as_it_is() {
-        let mut batch = Batch { copy: Some(((100, 200, 16), 1)), ..Default::default() };
-        assert!(!batch.join_copy((120, 220, 16)), "a gap");
-        assert_eq!(batch.copy, Some(((100, 200, 16), 1)));
-        // Contiguous, but the joined source and destination would overlap.
-        let mut batch = Batch { copy: Some(((100, 110, 8), 1)), ..Default::default() };
-        assert!(!batch.join_copy((108, 118, 8)), "an overlap");
-        assert_eq!(batch.copy, Some(((100, 110, 8), 1)));
-    }
-}
+mod tail_tests;

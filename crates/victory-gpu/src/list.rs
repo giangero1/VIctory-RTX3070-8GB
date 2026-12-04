@@ -890,7 +890,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { list.list.barriers(host) };
         }
     }
     0
@@ -923,7 +923,7 @@ fn ensure_transition(
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
     }
 }
 
@@ -1524,7 +1524,7 @@ extern "system" fn clear_rtv(
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
+                list.list.barriers(&[crate::host::transition(
                     texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),
@@ -1805,7 +1805,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            unsafe { list.list.barriers(&[barrier]) };
         }
     }
     let _ = (this, flags, control, address, size);
@@ -1857,6 +1857,35 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
     at
+}
+
+/// Newer lists' `0x470` `OMSetSampleMaskX(mask)`: 16 bits per pixel of each
+/// 2x2 quad (`MiniVI #419` / `ReVIctory PR #31`, `VICTORY_SAMPLE_MASK=0` disables).
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    if !sample_mask_on() {
+        return;
+    }
+    #[cfg(windows)]
+    with_state(this, |_, s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if victory_shader::emit::quad_pixels(mask).is_some() && !SEEN.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mask = format_args!("{mask:#018x}"),
+            "console sample mask active: partial-coverage draws use masked pixel twins (VICTORY_SAMPLE_MASK=0: disabled)"
+        );
+    }
+}
+
+fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sample_mask_switch(std::env::var_os("VICTORY_SAMPLE_MASK").as_deref()))
+}
+
+fn sample_mask_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
@@ -2413,7 +2442,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
     }
     #[cfg(not(windows))]
     let _ = (this, count);
@@ -2595,12 +2624,10 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers. 0x470 `(u64)`, called from a title's state
-/// flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers. 0x470 `(u64)` is `OMSetSampleMaskX`
+/// (`sample_mask_x`).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2704,5 +2731,24 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn the_sample_mask_is_slot_142_of_newer_lists_and_has_a_switch() {
+        let ours = sample_mask_x as *const ();
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[142], ours);
+        assert_eq!(0x470 / 8, 142);
+        assert!(LIST_FUNCTIONS.0.iter().all(|&f| f != ours));
+        #[cfg(windows)]
+        {
+            assert_eq!(NEWER_THIN_FUNCTIONS.0[142], thin::table(true)[142]);
+            assert_ne!(NEWER_THIN_FUNCTIONS.0[142], ours);
+            assert!(THIN_FUNCTIONS.0.iter().all(|&f| f != ours));
+        }
+        assert!(sample_mask_switch(None));
+        for on in ["1", "", "yes"] {
+            assert!(sample_mask_switch(Some(std::ffi::OsStr::new(on))), "{on:?}");
+        }
+        assert!(!sample_mask_switch(Some(std::ffi::OsStr::new("0"))));
     }
 }

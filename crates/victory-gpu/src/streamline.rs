@@ -124,7 +124,7 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            present_hook: var("VICTORY_STREAMLINE_PRESENT").is_none_or(|v| v.trim() != "0"),
             fsr_framegen,
             fsr_upscale,
             fidelityfx_dir: fsr::dir_from_env(),
@@ -417,20 +417,23 @@ static FG_COLOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Frames shown for each rendered one with frame generation
 /// (`VICTORY_FRAMEGEN_FRAMES`, 2 to 6; 2 when unset): 3 to 6 are DLSS
-/// Multi Frame Generation, which RTX 50 cards offer. Asked for as frames to
-/// generate (one less), and no more than frame generation says it can (on a
-/// card or driver that reports fewer, that many).
-fn frames_to_generate(most: u32) -> u32 {
+/// Multi Frame Generation, which RTX 50 cards offer.
+pub(crate) fn framegen_frames_requested() -> u32 {
     static SHOWN: OnceLock<u32> = OnceLock::new();
-    let shown = *SHOWN.get_or_init(|| {
+    *SHOWN.get_or_init(|| {
         let shown = std::env::var("VICTORY_FRAMEGEN_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(2);
         if !(2..=6).contains(&shown) {
             tracing::warn!(shown, "VICTORY_FRAMEGEN_FRAMES: 2 to 6 frames shown for each rendered one; 2 is taken");
             return 2;
         }
         shown
-    });
-    (shown - 1).min(most.max(1))
+    })
+}
+
+/// Asked for as frames to generate (one less), and no more than frame generation
+/// says it can (on a card or driver that reports fewer, that many).
+fn frames_to_generate(most: u32) -> u32 {
+    (framegen_frames_requested() - 1).min(most.max(1))
 }
 
 /// Sets `marker` for `frame` on the title's thread unless it is set for that
@@ -709,6 +712,57 @@ fn line_asked() -> bool {
     on("VICTORY_THIN") || on("VICTORY_ASYNC_SUBMIT")
 }
 
+const LOG_REPEAT_EVERY: u64 = 1000;
+const LOG_REPEAT_MAX_KEYS: usize = 4096;
+
+struct LogDeduper {
+    seen: std::collections::HashMap<String, u64>,
+    max_keys: usize,
+    every: u64,
+}
+
+impl LogDeduper {
+    fn new(max_keys: usize, every: u64) -> Self {
+        Self {
+            seen: std::collections::HashMap::new(),
+            max_keys,
+            every: every.max(1),
+        }
+    }
+
+    fn record(&mut self, text: &str) -> Option<u64> {
+        let key = message_key(text);
+        let times = if let Some(count) = self.seen.get_mut(key) {
+            *count += 1;
+            *count
+        } else if self.seen.len() >= self.max_keys {
+            return Some(1);
+        } else {
+            self.seen.insert(key.to_owned(), 1);
+            1
+        };
+        (times == 1 || times % self.every == 0).then_some(times)
+    }
+}
+
+fn log_repeat(text: &str) -> Option<u64> {
+    static SEEN: std::sync::Mutex<Option<LogDeduper>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(|| LogDeduper::new(LOG_REPEAT_MAX_KEYS, LOG_REPEAT_EVERY));
+    seen.record(text)
+}
+
+fn message_key(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some(after) = rest.strip_prefix('[') {
+        match after.find(']') {
+            Some(end) => rest = after[end + 1..].trim_start(),
+            None => break,
+        }
+    }
+    rest
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -718,8 +772,18 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
+    let count = match kind {
+        abi::LOG_ERROR => log_repeat(text),
+        abi::LOG_WARN if !noise => log_repeat(text),
+        _ => Some(1),
+    };
+    let Some(count) = count else {
+        return;
+    };
     match kind {
+        abi::LOG_ERROR if count > 1 => tracing::error!(target: "streamline", repeated = count, "{text}"),
         abi::LOG_ERROR => tracing::error!(target: "streamline", "{text}"),
+        abi::LOG_WARN if !noise && count > 1 => tracing::warn!(target: "streamline", repeated = count, "{text}"),
         abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
@@ -1789,6 +1853,7 @@ pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
     pub overlay: Option<(&'a ID3D12Resource, u32)>,
     pub size: [u32; 2],
+    pub buffers: u32,
     pub source_size: [u32; 2],
     /// With black bars: where the picture lies in the back buffer (top,
     /// left, width, height). Frame generation then works on that part
@@ -1991,7 +2056,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             }
         }
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = 2;
+        options.num_back_buffers = planes.buffers;
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);

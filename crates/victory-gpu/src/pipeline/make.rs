@@ -130,11 +130,19 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+/// Compute program that builds character heads' blend-shape mappings (`scene_input`),
+/// dispatched once at character load (adapted from `TrustNo1/Darner` / `MiniVI #381`, GPL-3.0).
+const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
+
 /// Confirmed first-scene producers (the title profile's `scene_input` role)
 /// and the bake's pixel shaders (`bake`). Prepare these at creation even on a
 /// cold launch so first scenes and bakes never miss their first frame.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
-    shaders.iter().any(|s| crate::title::plays(&s.hash, "scene_input") || crate::title::plays(&s.hash, "bake"))
+    shaders.iter().any(|s| {
+        s.hash == HEAD_BLEND_SHAPE_MAP
+            || crate::title::plays(&s.hash, "scene_input")
+            || crate::title::plays(&s.hash, "bake")
+    })
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -149,6 +157,10 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            }
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let face_shapes = face_shapes_first_use() && shaders.iter().any(|s| crate::title::plays(&s.hash, "face_shapes"));
@@ -894,5 +906,33 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn the_head_blend_shape_map_is_made_at_creation() {
+        let cs_shader = |hash: &str| {
+            Arc::new(super::super::Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                mirror: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+                #[cfg(windows)]
+                mask: None,
+                #[cfg(windows)]
+                masked_twins: Mutex::new(Vec::new()),
+            })
+        };
+        let head = Arc::new(Pending::new(vec![cs_shader(HEAD_BLEND_SHAPE_MAP)], None));
+        assert!(
+            head.scene_input && head.screen,
+            "head blend-shape mapping must prepare at creation with screen priority and wait budget"
+        );
+        let other = Arc::new(Pending::new(vec![cs_shader("0123456789abcdef")], None));
+        assert!(!other.scene_input && !other.screen);
     }
 }

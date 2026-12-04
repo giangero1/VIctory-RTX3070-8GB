@@ -237,57 +237,83 @@ pub fn title() -> Title {
 /// and Windows 11 drops that request while the window is hidden unless the
 /// process opts out. Process-wide, for the whole run.
 #[cfg(windows)]
+fn power_throttling_control_masks(efficiency_mode: bool) -> (u32, Option<u32>) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    };
+    if efficiency_mode {
+        (PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, None)
+    } else {
+        (
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            Some(PROCESS_POWER_THROTTLING_EXECUTION_SPEED),
+        )
+    }
+}
+
+#[cfg(windows)]
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
-    // Also: the system does not run this process at reduced speed (its
-    // "efficiency mode": lower clock, the slow cores of a hybrid processor)
-    // when its window is not the one in front, as while its owner works in
-    // another window or streams. The console has eight cores alike and no
-    // such mode. `VICTORY_EFFICIENCY_MODE=1` leaves the system its choice.
-    let execution = if std::env::var_os("VICTORY_EFFICIENCY_MODE").is_some_and(|v| v == "1") {
-        0
-    } else {
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-    };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
+    let efficiency_mode = std::env::var_os("VICTORY_EFFICIENCY_MODE").is_some_and(|v| v == "1");
+    let (primary_mask, fallback_mask) = power_throttling_control_masks(efficiency_mode);
+    let mut keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution,
+        ControlMask: primary_mask,
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
+    let mut power_unthrottled = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
-            (&raw const keep).cast(),
+            (&raw mut keep).cast(),
             size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+        )
+    } != 0;
+    if !power_unthrottled
+        && let Some(fallback) = fallback_mask
+    {
+        keep.ControlMask = fallback;
+        // SAFETY: plain process power-throttling opt-out.
+        power_unthrottled = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw mut keep).cast(),
+                size_of_val(&keep) as u32,
+            )
+        } != 0;
     }
-    ahead_of_other_programs();
+    // SAFETY: plain timer and execution-state settings.
+    unsafe {
+        timeBeginPeriod(1);
+        SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    }
+    ahead_of_other_programs(power_unthrottled);
 }
 
-/// The title's streaming thread runs below normal priority (on the console
-/// nobody else wants its core) and does all of the title's loading: a
-/// program that keeps the processors busy at normal priority (a build, a
-/// virus scan) starved it, loading took 40 to 60 s instead of 28 to 33, and
-/// the first scene ran without the models that were to be there (runs cpu-1,
-/// play-1125-0203). The process runs above normal, as long as it runs.
-/// `VICTORY_PROCESS_PRIORITY=normal`: as it was started.
 #[cfg(windows)]
-fn ahead_of_other_programs() {
+fn ahead_of_other_programs(power_unthrottled: bool) {
     use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
     if std::env::var_os("VICTORY_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0") {
+        tracing::info!(power_unthrottled, "Windows power throttling opt-out applied");
         return;
     }
     // SAFETY: a plain process setting.
     let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
-    tracing::info!(set, "the process runs above normal priority (VICTORY_PROCESS_PRIORITY=normal: not)");
+    tracing::info!(
+        set,
+        power_unthrottled,
+        "the process runs above normal priority (VICTORY_PROCESS_PRIORITY=normal: not)"
+    );
 }
 
 #[cfg(test)]

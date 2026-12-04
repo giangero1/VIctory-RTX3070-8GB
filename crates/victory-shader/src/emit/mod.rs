@@ -123,15 +123,22 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use container::MESH_OUTPUT_LIMIT;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lane_width_reasons, quad_guard_on, set_host_max_wave, set_host_nvidia, set_host_rdna, with_lds_unbounded};
+pub use lower::{PixelMask, host_settings, lane_width_reasons, quad_guard_on, set_host_max_wave, set_host_nvidia, set_host_rdna, with_lds_unbounded, with_pixel_mask};
 pub use rect::rect_list_gs;
 pub use shader::{
     FAULTS_CUT_LANES, FAULTS_DWORDS, kind_site, KIND_SITES, KIND_SITES_BASE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
     SLOT_MEMORY, SLOT_RT_STRUCTURE, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES_OFFSET, heap_view_addresses,
-    USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RT_TOP, USER_ROOT_ADDRESS,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views,
+    USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_RT_TOP, USER_ROOT_ADDRESS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, quad_place, quad_pixels, raw_views,
     set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+
+/// Output row used for `SV_Position` by the stage preceding a masked pixel shader
+/// (`MiniVI #419` / `ReVIctory PR #31`, GPL-3.0).
+pub fn position_row(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    signature(c.part(FourCC::OSG1)?.data).ok()?.into_iter().find(|e| e.kind == 3)?.row
+}
 
 /// Whether atomic subtractions are written as compare-exchange loops
 /// (`bitcode::Module::atomic_subtracts`, in `Shader::finish`, which every
@@ -179,6 +186,21 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+/// Whether a pixel program's kills go on in whole-quad mode (`VICTORY_KILL_QUADS=0`
+/// disables; default on; ported from `Lesloo/longroad` `84f08fb8`, GPL-3.0).
+pub fn kill_quads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KILL_QUADS").is_none_or(|v| v != "0"))
+}
+
+/// Applies pixel-only IR rewrites before structurisation (`kill_quads`).
+pub fn pixel_form(p: ir::Program, stage: HwStage) -> ir::Program {
+    match stage == HwStage::Ps && kill_quads() {
+        true => ir::without_kill_outs(&p).unwrap_or(p),
+        false => p,
+    }
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
@@ -367,7 +389,9 @@ pub fn builder_bounds() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (not on unless asked: `255` is every pass with it),
+///   128 global-buffer-aware cross-block CSE for `RawBuffer` SRVs (`DOM_LOADS`; on
+///   by default with loop headers pinned: `VICTORY_SHADER_OPT=63` omits 64 and 128).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -694,7 +718,7 @@ fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
             }
         }
     }
-    let p = crate::spill::build(&native)?;
+    let p = pixel_form(crate::spill::build(&native)?, native.stage);
     // Step P0 of hardware ray tracing: what the programs that trace rays hold (logging only).
     trace_census::note(&p, &c.digest);
     lift::note(&p, &c.digest);
@@ -851,6 +875,57 @@ thread_local! {
     static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// The wave-wide form as the last resort ([`with_wide_fallback`]).
     static WIDE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static TEST_LDS_BOUNDS_EXEMPT: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Face network matrix/dot/reduction kernels and blend-shape normal reconstruction
+/// compute shaders that index group-shared memory beyond the size declared in their
+/// native headers (`MiniVI #381` / `TrustNo1/Darner`, GPL-3.0).
+const FACE_PROGRAMS: [&str; 25] = [
+    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
+    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
+    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
+    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
+    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
+    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
+    "e4a7e088c7780ce8",
+];
+
+fn parse_lds_bounds_exempt(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let Some(value) = value else {
+        return (FACE_PROGRAMS.map(String::from).into(), Vec::new());
+    };
+    value
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && h != "0")
+        .partition(|h| h == "all" || (h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+fn lds_bounds_exempt_matches(list: &[String], program: &str) -> bool {
+    list.iter()
+        .any(|h| h == "all" || program.eq_ignore_ascii_case(h))
+}
+
+/// Whether the container being translated ([`with_program`]) is exempt from
+/// [`lower::lds_bounds`] clamping (`VICTORY_LDS_BOUNDS_EXEMPT`).
+pub(super) fn lds_bounds_exempt() -> bool {
+    #[cfg(test)]
+    if let Some(override_v) = TEST_LDS_BOUNDS_EXEMPT.with(|c| c.borrow().clone()) {
+        let (list, _) = parse_lds_bounds_exempt(override_v.as_deref());
+        return PROGRAM.with_borrow(|p| lds_bounds_exempt_matches(&list, p));
+    }
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let value = std::env::var("VICTORY_LDS_BOUNDS_EXEMPT").ok();
+        let (list, ignored) = parse_lds_bounds_exempt(value.as_deref());
+        if !ignored.is_empty() {
+            eprintln!("VICTORY_LDS_BOUNDS_EXEMPT: ignored {ignored:?}");
+        }
+        list
+    });
+    PROGRAM.with_borrow(|p| lds_bounds_exempt_matches(list, p))
 }
 
 /// Runs `f` with `hash` (16 hex digits of the container's BLAKE3) as the
@@ -2105,12 +2180,12 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(usual, 191, "all optimization passes except wide loads (DOM_LOADS + pre-wide passes)");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("255")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

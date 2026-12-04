@@ -503,8 +503,129 @@ fn neutral() -> Option<&'static ID3D12Resource> {
     neutral_of(Neutral::Flat)
 }
 
-/// The gray stand-in texture of `kind`, made once: colour 0x80, alpha just
-/// under a half (`VICTORY_NEUTRAL_ALPHA`, 0 to 255; unset: 127).
+/// Whether strict `#420` stand-in pruning (`gray_fits` -> `null_for`, alpha `0x00`)
+/// is enabled (`VICTORY_STANDIN_STRICT=1`). Default off keeps `v3.4`'s `0x7f`
+/// alpha and gray stand-ins for non-integer formats while textures stream in,
+/// preventing 1-second black texture flashes on `R8`/`BC4`/`BC6H` surfaces.
+fn standin_strict() -> bool {
+    std::env::var_os("VICTORY_STANDIN_STRICT").is_some_and(|v| v == "1")
+}
+
+/// Whether the neutral stand-in uses opaque alpha (`0xff` instead of `0x7f`/`0x00`)
+/// for alpha-capable formats (`VICTORY_STANDIN_OPAQUE=1` opts in).
+fn standin_opaque() -> bool {
+    std::env::var_os("VICTORY_STANDIN_OPAQUE").is_some_and(|v| v == "1")
+}
+
+/// Stand-in texel: neutral `0x80` chroma/luma (`~0.502`), with `0xff` when `opaque`,
+/// `0x00` when `strict` (`VICTORY_STANDIN_STRICT=1`), or `0x7f` by default (matching `v3.4`).
+const fn standin_texel(opaque: bool, strict: bool) -> [u8; 4] {
+    [0x80, 0x80, 0x80, if opaque { 0xff } else if strict { 0x00 } else { 0x7f }]
+}
+
+/// Whether `format` is an integer texture format that must not get a normalized gray stand-in.
+const fn integer_format(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_R32G32B32A32_UINT
+            | DXGI_FORMAT_R32G32B32A32_SINT
+            | DXGI_FORMAT_R32G32B32_UINT
+            | DXGI_FORMAT_R32G32B32_SINT
+            | DXGI_FORMAT_R16G16B16A16_UINT
+            | DXGI_FORMAT_R16G16B16A16_SINT
+            | DXGI_FORMAT_R32G32_UINT
+            | DXGI_FORMAT_R32G32_SINT
+            | DXGI_FORMAT_R10G10B10A2_UINT
+            | DXGI_FORMAT_R8G8B8A8_UINT
+            | DXGI_FORMAT_R8G8B8A8_SINT
+            | DXGI_FORMAT_R16G16_UINT
+            | DXGI_FORMAT_R16G16_SINT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_R8G8_UINT
+            | DXGI_FORMAT_R8G8_SINT
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SINT
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SINT
+    )
+}
+
+/// Whether `0.5` gray is a safe picture stand-in for `format`, excluding linear
+/// depth/distance float/16-bit unorm data, HDR lighting/reflection float/BC6H
+/// maps, single-channel roughness/wetness/alpha mask formats (`R8_UNORM`,
+/// `R8_TYPELESS`, `A8_UNORM`, `BC4_UNORM`), depth-stencil, and signed normal formats.
+/// Ported from `MiniVI #409`/`#420` (`GPL-3.0-or-later`).
+fn gray_fits(format: u32) -> bool {
+    !matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_R32G32B32_FLOAT
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC6H_UF16
+            | DXGI_FORMAT_BC6H_SF16
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_A8_UNORM
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC4_UNORM
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_D16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_BC5_SNORM
+    )
+}
+
+/// Whether `format` is a non-alpha picture or normal-map format whose hardware
+/// SRV always returns `1.0` in the alpha channel (`BC5`, `R8G8`, `B8G8R8X8`,
+/// `B5G6R5`).
+const fn format_without_alpha(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+            | DXGI_FORMAT_B5G6R5_UNORM
+    )
+}
+
+/// Component mapping for a neutral stand-in SRV of `format` (`MiniVI #420`):
+/// non-alpha formats force `A = 1.0` (`FORCE_VALUE_1`) matching hardware SRV
+/// semantics while alpha-capable formats read the stand-in's alpha (`0x00` default).
+const fn standin_component_mapping(format: u32) -> u32 {
+    if format_without_alpha(format) {
+        (D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0.0 as u32)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1.0 as u32) << 3)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2.0 as u32) << 6)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32) << 9)
+            | (1 << 12)
+    } else {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    }
+}
+
+/// The gray stand-in texture of `kind`, made once: colour `0x80`, transparent alpha
+/// `0x00` by default (`VICTORY_STANDIN_OPAQUE=1` -> `0xff`, or `VICTORY_NEUTRAL_ALPHA`).
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
     static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
     TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
@@ -525,14 +646,15 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     // SAFETY: the buffer's mapping; plain creation and recording, waited
     // for before what it names goes.
     unsafe {
-        // Colour 0x80 (the middle, for colour, normal and material textures alike);
-        // alpha 0x7F, just under a half, so that surfaces cut out by alpha (leaves,
-        // fences, wires) are discarded while their texture is not there, and not
-        // drawn as grey or stippled sheets. After VIctory-Belobug-AMD 803a301c
-        // (eikkapine). `VICTORY_NEUTRAL_ALPHA=128`: as before.
-        let alpha = std::env::var("VICTORY_NEUTRAL_ALPHA").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0x7f);
+        let texel = match std::env::var("VICTORY_NEUTRAL_ALPHA")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+        {
+            Some(alpha) => [0x80, 0x80, 0x80, alpha],
+            None => standin_texel(standin_opaque(), standin_strict()),
+        };
         for pixel in std::slice::from_raw_parts_mut(data, 256).chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[0x80, 0x80, 0x80, alpha]);
+            pixel.copy_from_slice(&texel);
         }
         let mut made: Option<ID3D12Resource> = None;
         device
@@ -611,16 +733,22 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     const TEXTURE3D: u32 = 8;
     const TEXTURECUBE: u32 = 9;
     const TEXTURECUBE_ARRAY: u32 = 10;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    let (format, dimension) = match view {
+        View::Shader(_, Some(desc)) => (desc[0], desc[1]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[0], desc[1]),
+        _ => (0, 0),
     };
+    let pc_fmt = crate::resource::pc_format(format);
+    if pc_fmt != 0 && (integer_format(pc_fmt) || (standin_strict() && !gray_fits(pc_fmt))) {
+        null_for(view, at);
+        return None;
+    }
+    let mapping = standin_component_mapping(pc_fmt);
     let all = neutral_all_kinds();
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: dimension,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Shader4ComponentMapping: mapping,
         Anonymous: anonymous,
     };
     let (kind, desc) = match dimension {
@@ -8074,6 +8202,37 @@ mod tests {
         }
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn neutral_standin_rules_and_texel_formats() {
+        assert!(!standin_opaque(), "VICTORY_STANDIN_OPAQUE must default off");
+        assert!(!standin_strict(), "VICTORY_STANDIN_STRICT must default off");
+        assert_eq!(standin_texel(true, false), [0x80, 0x80, 0x80, 0xff]);
+        assert_eq!(standin_texel(false, false), [0x80, 0x80, 0x80, 0x7f]);
+        assert_eq!(standin_texel(false, true), [0x80, 0x80, 0x80, 0x00]);
+        assert!(integer_format(DXGI_FORMAT_R32_UINT.0 as u32));
+        assert!(!integer_format(DXGI_FORMAT_BC7_UNORM.0 as u32));
+        assert!(gray_fits(DXGI_FORMAT_BC7_UNORM.0 as u32));
+        assert!(gray_fits(DXGI_FORMAT_BC5_UNORM.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_R8_TYPELESS.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_A8_UNORM.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_BC4_UNORM.0 as u32));
+        const FORCE_A1: u32 = (D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0.0 as u32)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1.0 as u32) << 3)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2.0 as u32) << 6)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32) << 9)
+            | (1 << 12);
+        assert_eq!(FORCE_A1, 6792);
+        assert_eq!(standin_component_mapping(DXGI_FORMAT_BC5_UNORM.0 as u32), FORCE_A1);
+        assert_eq!(standin_component_mapping(DXGI_FORMAT_R8G8_UNORM.0 as u32), FORCE_A1);
+        assert_eq!(standin_component_mapping(DXGI_FORMAT_B8G8R8X8_UNORM.0 as u32), FORCE_A1);
+        assert_eq!(standin_component_mapping(DXGI_FORMAT_B5G6R5_UNORM.0 as u32), FORCE_A1);
+        assert_eq!(
+            standin_component_mapping(DXGI_FORMAT_BC3_UNORM.0 as u32),
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        );
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.

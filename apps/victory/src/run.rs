@@ -202,8 +202,25 @@ pub fn run(
             _ => e,
         }
     };
-    let upscaler_values = |mode: victory_hle::streamline::Mode| {
-        victory_profile::Values::default().u8("upscaler_mode", mode.ffx_mode()).f32("upscaler_scale", mode.scale())
+/// The output the title's FidelityFX path scales its scene from without the
+/// 1440p patch: the Series S picture, 1920x1080; on Series X the display mode
+/// reported to it (`VICTORY_DISPLAY_MODE`, else 3840x2160).
+#[cfg(windows)]
+fn title_output(console: Console) -> [u32; 2] {
+    if matches!(console, Console::SeriesS) {
+        return [1920, 1080];
+    }
+    std::env::var("VICTORY_DISPLAY_MODE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+        })
+        .unwrap_or([3840, 2160])
+}
+
+    let upscaler_values = |mode: victory_hle::streamline::Mode, output: [u32; 2]| {
+        victory_profile::Values::default().u8("upscaler_mode", mode.ffx_mode()).f32("upscaler_scale", mode.scale_for(output))
     };
     let scale_values = |scale: f32| victory_profile::Values::default().f32("scene_scale", scale);
     let upscaler_route = with_groups(&["upscaler_path", "scene_scale"]);
@@ -221,8 +238,9 @@ pub fn run(
             .u32("scanout_bytes", display::scanout_bytes(width)?);
         // With the upscaler route, all three groups at the mode's scale; if
         // that cannot be, the output alone at its scene's scale.
+        let output_size = [width, display::HEIGHT];
         let with_route = upscaler.map(|mode| {
-            let (up, scale) = (upscaler_values(mode), scale_values(mode.scale()));
+            let (up, scale) = (upscaler_values(mode, output_size), scale_values(mode.scale_for(output_size)));
             let planned = match upscaler_route {
                 Some(_) => victory_loader::patch_groups::plan_prepared(p, &[("native_output", &output), ("upscaler_path", &up), ("scene_scale", &scale)], &prepared)
                     .map_err(|e| e.to_string()),
@@ -235,7 +253,7 @@ pub fn run(
         let images = match with_route {
             Some((mode, Ok(runs))) => {
                 victory_loader::patch_groups::write_prepared(&runs, &mut prepared);
-                let [rw, rh] = mode.render_size([width, display::HEIGHT]);
+                let [rw, rh] = mode.render_size_for(output_size);
                 println!(
                     "display        {width}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     display::HEIGHT,
@@ -281,7 +299,8 @@ pub fn run(
             None => cfg.cache_subdir("images")?,
         }
     } else if let Some(mode) = upscaler {
-        let (up, scale) = (upscaler_values(mode), scale_values(mode.scale()));
+        let output_size = title_output(console);
+        let (up, scale) = (upscaler_values(mode, output_size), scale_values(mode.scale_for(output_size)));
         let applied = match upscaler_route {
             Some(p) => victory_loader::patch_groups::apply_prepared(p, &[("upscaler_path", &up), ("scene_scale", &scale)], &mut prepared)
                 .map(|_| ())
@@ -290,7 +309,14 @@ pub fn run(
         };
         match applied {
             Ok(()) => {
-                println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
+                let [rw, rh] = mode.render_size_for(output_size);
+                println!(
+                    "display        the title's output, scene at {} of it ({rw}x{rh} of {}x{}) through its FidelityFX path ({})",
+                    mode.scale_for(output_size),
+                    output_size[0],
+                    output_size[1],
+                    mode.name()
+                );
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {

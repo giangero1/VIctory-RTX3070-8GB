@@ -294,11 +294,50 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
-    buffer: ID3D12Resource,
+    /// Made with the view, or for a pair copied from texture to texture ([`alias_direct`]) when
+    /// a copy first goes through it; `None` inside if the host had none to give then.
+    buffer: std::sync::OnceLock<Option<ID3D12Resource>>,
+    bytes: u64,
+    name: String,
+    /// Whether the host copies directly between the two formats ([`direct_pair`]).
+    direct: bool,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+}
+
+fn through_buffer(host: &crate::host::Host, bytes: u64, name: &str) -> Option<ID3D12Resource> {
+    let buffer = host.uav_buffer(bytes)?;
+    crate::host::name(&buffer, || name.to_owned());
+    Some(buffer)
+}
+
+/// Whether the host copies texture-to-texture texel for texel without a buffer:
+/// `R32_UINT`/`R32_SINT` -> `R9G9B9E5_SHAREDEXP` (Direct3D 10.1+ format conversion).
+/// Ported from `Lesloo/longroad` (`bd444625` & `d086e66a`, GPL-3.0).
+fn direct_pair(written: i32, read: i32) -> bool {
+    const R32_UINT: i32 = 42;
+    const R32_SINT: i32 = 43;
+    const R9G9B9E5: i32 = 67;
+    matches!(written, R32_UINT | R32_SINT) && read == R9G9B9E5
+}
+
+/// Whether the copy behind a [`direct_pair`] aliased view goes directly from
+/// texture to texture instead of through a staging buffer (`VICTORY_ALIAS_DIRECT=0`
+/// restores the staging buffer; default on).
+fn alias_direct() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ALIAS_DIRECT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_DIRECT").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ALIAS_DIRECT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -323,7 +362,6 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// as [`upload`] does. False if the copy cannot be made: the caller fills
 /// the texture from title memory, as before.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
-    const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
@@ -392,15 +430,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
-                };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
+                let name = format!(
+                    "alias copy {}x{} f{} to f{}",
+                    of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                );
+                let direct = direct_pair(of_from.Format.0, of_to.Format.0);
+                let buffer = std::sync::OnceLock::new();
+                if !(direct && alias_direct()) {
+                    let Some(made) = through_buffer(host, bytes[0], &name) else {
+                        return false;
+                    };
+                    let _ = buffer.set(Some(made));
+                }
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -409,11 +450,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts,
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
+                    direct,
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    bytes: bytes[0],
+                    name,
+                    direct,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -433,7 +478,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             D3D12_RESOURCE_STATES(state as i32),
         );
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
         before
     });
     if !first && before.is_none() {
@@ -449,9 +494,26 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
+    let buffer = if through.direct && alias_direct() {
+        None
+    } else {
+        through.buffer.get_or_init(|| through_buffer(host, through.bytes, &through.name)).as_ref()
+    };
+    let Some(buffer) = buffer else {
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("alias direct of {source:?} into {placed:?}"));
+        // SAFETY: an open list and live textures, source in COPY_SOURCE and placed in COPY_DEST;
+        // both have matching dimensions and parts for Direct3D 10.1 format-conversion copy.
+        unsafe {
+            for index in 0..through.parts.len() {
+                list.list.CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+            }
+        }
+        return alias_copied(list, source, before);
+    };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -468,21 +530,26 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // the footprints and rests in the common state between copies.
     unsafe {
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            .barriers(&[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            .barriers(&[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+            .barriers(&[crate::host::transition(buffer, read, common)]);
     }
-    list.keep(&through.buffer);
+    list.keep(buffer);
+    alias_copied(list, source, before)
+}
+
+fn alias_copied(list: &HostList, source: This, before: Option<u32>) -> bool {
+    const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -3291,5 +3358,15 @@ mod live_tests {
         assert_eq!(next_after(&set, 0x5000, 0x9000), None, "not at the limit");
         assert_eq!(next_after(&set, 0x9000, usize::MAX), None);
         assert_eq!(next_after(&set, usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn only_r32_integers_read_as_shared_exponent_are_copied_directly() {
+        assert!(super::direct_pair(42, 67));
+        assert!(super::direct_pair(43, 67));
+        assert!(!super::direct_pair(67, 42));
+        assert!(!super::direct_pair(42, 42));
+        assert!(!super::direct_pair(41, 67));
+        assert!(!super::direct_pair(42, 28));
     }
 }

@@ -69,6 +69,11 @@ pub(crate) struct Shader {
     pub(crate) mirror: Option<crate::mirror::Part>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Masked pixel-shader form (`OMSetSampleMaskX`), `None` for the plain shader.
+    #[cfg(windows)]
+    pub(crate) mask: Option<victory_shader::emit::PixelMask>,
+    #[cfg(windows)]
+    masked_twins: Mutex<Vec<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -123,6 +128,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                mask: None,
+                #[cfg(windows)]
+                masked_twins: Mutex::new(Vec::new()),
             })
         })
         .clone()
@@ -148,14 +157,25 @@ pub(crate) struct Translated {
     /// pipeline of it is made, with `VICTORY_DROP_DXIL=1`, and read again
     /// from the shader cache when one is made next ([`Shader::let_dxil_go`]).
     dxil: Mutex<Option<Arc<Vec<u8>>>>,
+    /// Output row of `SV_Position` in the translated DXIL (`OSG1`), cached
+    /// for masked pixel-shader twins.
+    pub(crate) position_row: Option<u32>,
 }
 
 #[cfg(windows)]
 impl Translated {
     /// `host` with its code taken out into [`Translated::dxil`].
-    fn of(mut host: victory_shader::emit::HostShader, threads: Option<[u32; 3]>, used: Vec<victory_shader::UsedResource>, tables: crate::draw::TablePlan, stores: bool, stores_by_address: bool) -> Translated {
+    fn of(
+        mut host: victory_shader::emit::HostShader,
+        position_row: Option<u32>,
+        threads: Option<[u32; 3]>,
+        used: Vec<victory_shader::UsedResource>,
+        tables: crate::draw::TablePlan,
+        stores: bool,
+        stores_by_address: bool,
+    ) -> Translated {
         let dxil = Mutex::new(Some(Arc::new(std::mem::take(&mut host.dxil))));
-        Translated { host, threads, used, tables, stores, stores_by_address, picks: Default::default(), dxil }
+        Translated { host, threads, used, tables, stores, stores_by_address, picks: Default::default(), dxil, position_row }
     }
 }
 
@@ -183,7 +203,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let done = translate(&self.container, self.mask);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -237,7 +257,13 @@ impl Shader {
         if self.container.is_empty() {
             return None;
         }
-        let code = Arc::new(crate::shader_cache::host_shader(&self.container).ok()?.dxil);
+        let reloaded = match self.mask {
+            Some(mask) => crate::shader_cache::host_shader_masked(&self.container, mask),
+            None => crate::shader_cache::host_shader(&self.container),
+        }
+        .ok()?
+        .dxil;
+        let code = Arc::new(reloaded);
         DXIL_DROPPED[1].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
         KEPT[3].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
         *held = Some(code.clone());
@@ -266,10 +292,33 @@ impl Shader {
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
+
+    fn translation_made(&self) -> Option<&Translated> {
+        self.translated.get()?.as_ref()
+    }
+
+    pub(crate) fn masked(&self, mask: victory_shader::emit::PixelMask) -> Arc<Shader> {
+        let mut twins = self.masked_twins.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(twin) = twins.iter().find(|t| t.mask == Some(mask)) {
+            return twin.clone();
+        }
+        let twin = Arc::new(Shader {
+            stage: self.stage,
+            hash: self.hash.clone(),
+            container: self.container.clone(),
+            ambient: self.ambient,
+            mirror: self.mirror,
+            translated: OnceLock::new(),
+            mask: Some(mask),
+            masked_twins: Mutex::new(Vec::new()),
+        });
+        twins.push(twin.clone());
+        twin
+    }
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -278,7 +327,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = match mask {
+        Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
+        None => crate::shader_cache::host_shader(container)?,
+    };
+    let position_row = victory_shader::emit::position_row(&host.dxil);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -296,7 +349,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
-    Ok(Translated::of(host, threads, used, tables, stores, stores_by_address))
+    Ok(Translated::of(host, position_row, threads, used, tables, stores, stores_by_address))
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -526,6 +579,8 @@ impl Shader {
             ambient: None,
             mirror: None,
             translated: cell,
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
         })
     }
 }
@@ -560,23 +615,25 @@ pub(crate) fn translate_linked(
     ) {
         Ok((ms_host, ps_host)) => {
             let ms_bytes = victory_shader::emit::mesh_output_bytes(&ms_host.dxil);
+            let ms_pos_row = victory_shader::emit::position_row(&ms_host.dxil);
             let ms_orig = ms.translated()?;
             let ms_used = ms_orig.used.clone();
             let ms_tables = crate::draw::TablePlan::new(&ms_used, &ms_host.root_indexed_views);
             let mesh = Shader::from_translated(
                 ms.stage,
                 ms.hash.clone(),
-                Translated::of(ms_host, ms_orig.threads, ms_used, ms_tables, ms_orig.stores, ms_orig.stores_by_address),
+                Translated::of(ms_host, ms_pos_row, ms_orig.threads, ms_used, ms_tables, ms_orig.stores, ms_orig.stores_by_address),
             );
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => {
+                    let ps_pos_row = victory_shader::emit::position_row(&host.dxil);
                     let ps_orig = p.translated()?;
                     let ps_used = ps_orig.used.clone();
                     let ps_tables = crate::draw::TablePlan::new(&ps_used, &host.root_indexed_views);
                     Some(Shader::from_translated(
                         p.stage,
                         p.hash.clone(),
-                        Translated::of(host, ps_orig.threads, ps_used, ps_tables, ps_orig.stores, ps_orig.stores_by_address),
+                        Translated::of(host, ps_pos_row, ps_orig.threads, ps_used, ps_tables, ps_orig.stores, ps_orig.stores_by_address),
                     ))
                 }
                 _ => None,
@@ -622,6 +679,9 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// Guarded masked twin created lazily on the first draw under a partial `OMSetSampleMaskX`.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -678,6 +738,35 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Guarded masked twin for `OMSetSampleMaskX` (`MiniVI #419` / `ReVIctory PR #31`).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = match p.masked.get() {
+        Some(masked) => masked.as_ref()?,
+        None => {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel");
+            let before = p.shaders.iter().find(|s| matches!(s.stage, "vertex" | "mesh"));
+            let position_row = match (ps, before) {
+                (Some(_), Some(before)) => before.translation_made()?.position_row,
+                _ => None,
+            };
+            p.masked
+                .get_or_init(|| {
+                    let mut shaders = p.shaders.clone();
+                    shaders[ps?] = shaders[ps?].masked(victory_shader::emit::PixelMask { position_row });
+                    let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+                    Some(Arc::new(make::Pending::new(shaders, graphics)))
+                })
+                .as_ref()?
+        }
+    };
+    make::ready(masked)
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -970,6 +1059,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,

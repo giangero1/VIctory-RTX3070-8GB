@@ -55,14 +55,18 @@ $env:VICTORY_CONFIG = $config
 $env:VICTORY_STREAMLINE_DIR = $streamline
 $env:VICTORY_FIDELITYFX_DIR = $fidelity
 
-# RTX 3070 8 GB + 5800X3D (Foxhound v0.8.3 + v3.3 tuning):
+# RTX 3070 8 GB + 5800X3D (Foxhound v0.8.3 + v3.5 tuning):
 # - Keeps v0.8.3's fast write/submit/texspk defaults from play-foxhound.ps1
 #   (SUBMIT_SPLIT=1, ASK_FIRST=1, OFF_LINE=1, TEXSPK_PASS_MS=8, PASSES_HOT=1,
 #   STORE_BESIDE=1, GUARD_HOT=50, FAULT_UNLOCKED=1).
-# - Adds v3.3 8 GB residency, residency-wait split (textures), background
-#   shader throttling (world), tight windowing, and visual/lighting parity.
+# - Enables v3.5 RTX 3070 8 GB residency & pool-margin protection (#458, #322),
+#   64 MiB XMem pools (#418), 8px DLSS render alignment (#332 -> 952x536 cloud pass),
+#   triple-buffered swapchain (#414), barrier coalescing & no-wait joins (#415),
+#   per-lane priorities (#417), OMSetSampleMaskX LOD fading (#419), whole-quad kills,
+#   direct alias copies, neutral stand-in alpha (#420), and polling-loop CSE (#401).
 $overrides = @{
     VICTORY_AMBIENT = '0.8'
+    VICTORY_AMBIENT_SPECULAR = '1'
     VICTORY_HOST_WAVE = '32'
     VICTORY_LEVELS_ON_DEMAND = '0'
     VICTORY_FRAMEGEN = '0'
@@ -77,7 +81,10 @@ $overrides = @{
     VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1024'
     VICTORY_TEXTURE_ROOM_PERCENT = '75'
     VICTORY_TEXTURE_STAGE_MS = '24'
-    VICTORY_CARD_AWAKE = '1'
+    VICTORY_CARD_AWAKE = '0'
+    VICTORY_FFX_RENDER_ALIGN = '8'
+    VICTORY_SWAPCHAIN_BUFFERS = '3'
+    VICTORY_SECTION_MB = '64'
     VICTORY_HOST_NVIDIA = '1'
     VICTORY_WAIT_RESIDENT = 'textures'
     VICTORY_ROOM_BY_BLOCKS = '1'

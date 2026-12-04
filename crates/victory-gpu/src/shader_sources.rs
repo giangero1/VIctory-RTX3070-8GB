@@ -292,8 +292,17 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // Not under the room's floor in a close view (`VICTORY_AMBIENT_FLOOR`).
     if (floor_share > 0.0) found = max(found, cells[FLOOR].rgb * floor_share * saturate(cells[FLOOR].a) * level);
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+#ifdef CLEAN
+    found = min(found, 1.5);
+#endif
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+#ifdef CHROMA_SCRUB
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+    if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+#endif
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -404,6 +413,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (garbage >= 1 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+#ifdef CHROMA_SCRUB
+    if (garbage >= 1 && was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+#endif
     // And neon green (green over 1.8x red and blue), after VIctory-xmem
     // 5a60834: a candidate for surfaces lit mostly by probes (vehicles,
     // glass) drawn flat green, a few at a time. Light off grass can pass
@@ -1102,10 +1114,32 @@ pub(crate) const AMBIENT_PASSES: [(&str, &str); 8] = [
     ("RAISE", "keep_depth"),
 ];
 
+/// Caps specular reflection stand-in luminance (`min(found, 1.5)`) via `#define CLEAN`
+/// (default on; `VICTORY_AMBIENT_CLEAN=0` disables; ported from `HUAXIANs/VIctory-RTX` `e49340b`, GPL-3.0).
+fn clean_define() -> &'static str {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("VICTORY_AMBIENT_CLEAN").ok().as_deref().map(str::trim) != Some("0")) {
+        "#define CLEAN\n"
+    } else {
+        ""
+    }
+}
+
+/// Chromatic probe-garbage scrub for reflections and diffuse resolves via `#define CHROMA_SCRUB`
+/// (default on; `VICTORY_AMBIENT_CHROMA_SCRUB=0` disables; ported from `HUAXIANs/VIctory-RTX` `e49340b`, GPL-3.0).
+fn chroma_scrub_define() -> &'static str {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("VICTORY_AMBIENT_CHROMA_SCRUB").ok().as_deref().map(str::trim) != Some("0")) {
+        "#define CHROMA_SCRUB\n"
+    } else {
+        ""
+    }
+}
+
 /// [`AMBIENT`] as one pass compiles it (`ambient.rs`).
 #[allow(dead_code)]
 pub(crate) fn ambient_source(part: &str) -> String {
-    format!("#define {part}\n{AMBIENT}")
+    format!("#define {part}\n{}{}{AMBIENT}", clean_define(), chroma_scrub_define())
 }
 
 /// An argument clamp ([`INDIRECT_CLAMP`], [`INDIRECT_BATCH_CLAMP`]) with its three settings

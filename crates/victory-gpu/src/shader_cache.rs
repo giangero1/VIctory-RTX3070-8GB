@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, PixelMask, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -129,8 +129,14 @@ fn build() -> [u8; 32] {
             "VICTORY_LOOP_TRIPS",
             // Whether NaN and infinity are taken out of colour exports and typed image stores.
             "VICTORY_NAN_GUARD",
+            "VICTORY_NAN_SCRUB",
+            "VICTORY_NAN_SCRUB_INF",
+            "VICTORY_NAN_SCRUB_STORE_INF",
+            "VICTORY_NAN_EXACT",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            "VICTORY_LDS_BOUNDS_EXEMPT",
+            "VICTORY_KILL_QUADS",
             // The water's two switches pick the form too: a cache made with
             // them otherwise served its translations to a run without, and
             // the other way.
@@ -201,6 +207,17 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, None)
+}
+
+/// The translation of a console pixel shader container for draws under
+/// `OMSetSampleMaskX` (`MiniVI #419` / `ReVIctory PR #31`, GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<HostShader, String> {
+    host_shader_as(container, Some(mask))
+}
+
+fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
     // Programs the run's title profile names as addressing shared memory past their own size
     // (role `lds_unbounded`, `VICTORY_LDS_UNBOUNDED=0`: bounded as every other) translate
     // without the bound. (After pull request 378, Excaliburcccc; the finding of
@@ -221,18 +238,41 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         let hash = blake3::hash(c).to_hex();
         let run = || {
             let emit = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
-            if unbounded(c) { victory_shader::emit::with_lds_unbounded(emit) } else { emit() }
+            let run_unbounded = || {
+                if unbounded(c) {
+                    victory_shader::emit::with_lds_unbounded(emit)
+                } else {
+                    emit()
+                }
+            };
+            match mask {
+                Some(mask) => victory_shader::emit::with_pixel_mask(mask, run_unbounded),
+                None => run_unbounded(),
+            }
         };
         victory_shader::emit::with_program(&hash[..16], run)
     };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &mask_key(build(), mask), container, translate),
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// Distinct cache key per masked `SV_Position` input row so plain and masked
+/// forms never collide while plain keys stay unchanged.
+fn mask_key(key: [u8; 32], mask: Option<PixelMask>) -> [u8; 32] {
+    let Some(mask) = mask else {
+        return key;
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(b"pixel program under the console's sample mask");
+    hash.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// Whether the title profile's `lds_unbounded` programs translate without the shared-memory
@@ -554,5 +594,25 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn the_masked_form_never_shares_a_key_with_the_plain_one() {
+        let rows = [None, Some(0), Some(1), Some(2)];
+        let mut seen = Vec::new();
+        for build in [[7u8; 32], [8u8; 32]] {
+            for settings in [0u8, 1u8] {
+                let mut plain = build;
+                plain[0] = settings;
+                assert_eq!(mask_key(plain, None), plain);
+                seen.push(plain);
+                for position_row in rows {
+                    seen.push(mask_key(plain, Some(PixelMask { position_row })));
+                }
+            }
+        }
+        for (i, k) in seen.iter().enumerate() {
+            assert!(seen[..i].iter().all(|other| other != k), "key {i} collided");
+        }
     }
 }

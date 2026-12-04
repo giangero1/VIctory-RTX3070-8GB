@@ -772,6 +772,71 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// A pixel program without the early-outs of its kills (`VICTORY_KILL_QUADS`).
+/// Leaves whole-quad mode intact so killed helper lanes keep computing gradients
+/// along triangle edges (`PS_Textured_Eight`, ported from `Lesloo/longroad` `84f08fb8`, GPL-3.0).
+pub(crate) fn without_kill_outs(p: &Program) -> Option<Program> {
+    let kill_end = |b: usize| {
+        let block = &p.blocks[b];
+        block.exit == Exit::End
+            && block.insts.iter().any(|i| matches!(i.fields, Fields::Exp { target: 9, .. }))
+            && block.insts.iter().all(|i| match &i.fields {
+                Fields::Sop { .. } | Fields::Sopp { .. } => true,
+                Fields::Exp { target, src, .. } => *target == 9 && src.iter().all(Option::is_none),
+                _ => false,
+            })
+    };
+    let mut blocks = p.blocks.clone();
+    let mut any = false;
+    for block in &mut blocks {
+        let Exit::Branch { taken, not_taken } = block.exit else {
+            continue;
+        };
+        let [.., kill, branch] = block.insts.as_slice() else {
+            continue;
+        };
+        if branch.name() != "s_cbranch_scc0"
+            || !matches!(kill.name(), "s_andn2_b32" | "s_andn2_b64")
+            || !kill_end(taken)
+        {
+            continue;
+        }
+        let Fields::Sop { dst: Some(Operand::Scalar { code: d, .. }), src, .. } = &kill.fields else {
+            continue;
+        };
+        let [Operand::Scalar { code: a, .. }, Operand::Scalar { code: EXEC, .. }] = src.as_slice() else {
+            continue;
+        };
+        let Some(live) = kill.write(Reg::S(*d)) else {
+            continue;
+        };
+        if a != d || branch.read(Reg::Scc).is_none() || branch.read(Reg::Scc) != kill.write(Reg::Scc) {
+            continue;
+        }
+        let wqm = p.blocks[not_taken].insts.first();
+        if !wqm.is_some_and(|i| matches!(i.name(), "s_wqm_b32" | "s_wqm_b64") && i.read(Reg::S(*d)) == Some(live)) {
+            continue;
+        }
+        block.insts.pop();
+        block.exit = Exit::Jump(not_taken);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    for b in 1..blocks.len() {
+        if blocks[b].preds.is_empty() && kill_end(b) {
+            blocks[b].insts.clear();
+        }
+    }
+    split_irreducible(&mut blocks).ok()?;
+    Some(rename(blocks, p.wave64, p.vgprs))
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -2383,5 +2448,31 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    fn kill(wqm_src: u32) -> Vec<u32> {
+        vec![
+            0xBE86_037E,           // s_mov_b32 s6, exec_lo
+            0xBEFE_097E,           // s_wqm_b32 exec_lo, exec_lo
+            0x7C28_10F2,           // v_cmpx_gt_f32 exec_lo, 1.0, v8
+            0x8A86_7E06,           // s_andn2_b32 s6, s6, exec_lo
+            0xBF84_0003,           // s_cbranch_scc0 -> 32
+            0xBE81_0900 | wqm_src, // s_wqm_b32 s1, s<wqm_src>
+            0x877E_017E,           // s_and_b32 exec_lo, exec_lo, s1
+            S_ENDPGM,
+            0xBEFE_0306,           // s_mov_b32 exec_lo, s6
+            0xF800_1890,
+            0x0000_0000,           // exp null off, off, off, off done vm
+            S_ENDPGM,
+        ]
+    }
+
+    #[test]
+    fn a_kill_goes_on_in_whole_quad_mode() {
+        let p = build_words(&kill(6), false);
+        let q = without_kill_outs(&p).expect("the kill's early-out");
+        assert!(q.blocks.iter().flat_map(|b| &b.insts).all(|i| i.name() != "s_cbranch_scc0"));
+        assert!(matches!(q.blocks[0].exit, Exit::Jump(_)), "{:?}", q.blocks[0].exit);
+        assert!(without_kill_outs(&build_words(&kill(7), false)).is_none());
     }
 }

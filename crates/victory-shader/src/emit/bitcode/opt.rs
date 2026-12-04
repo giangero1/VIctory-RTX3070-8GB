@@ -26,6 +26,9 @@
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
+//! - [`DOM_LOADS`]: extends CSE to `RawBuffer` SRV loads across dominated
+//!   blocks when every path from the dominating load is free of global buffer
+//!   writes, atomics, global/group UAV barriers, and loop headers (`MiniVI #396` & `#401`).
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -60,13 +63,16 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Global-buffer-aware CSE for `RawBuffer` SRV loads across dominated blocks
+/// while every path preserves global buffer memory and does not cross a loop
+/// header (`MiniVI #396` & `#401`, GPL-3.0).
+pub const DOM_LOADS: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
+/// The passes that run when nothing says which: every one including [`DOM_LOADS`]
+/// but without [`WIDE`] (`191`; `VICTORY_SHADER_OPT=63` omits both [`WIDE`] and [`DOM_LOADS`]).
 pub const DEFAULT: u32 = ALL & !WIDE;
 
 /// What the instructions a module writes use, of the features a shader
@@ -92,6 +98,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
+    BufferRead(usize, u32, Vec<V>),
     Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -109,6 +116,27 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for entry).
+    idom: Vec<usize>,
+    /// RPO position per block (`usize::MAX` if unreachable).
+    number: Vec<usize>,
+}
+
+/// Whether block `a` dominates block `b` in the dominator tree `idom`.
+fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
+    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
+        return false;
+    }
+    let mut cur = b;
+    loop {
+        if cur == a {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+        cur = idom[cur];
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -229,7 +257,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -348,6 +376,8 @@ impl Module {
             order,
             children,
             preds,
+            idom,
+            number,
         }
     }
 
@@ -760,7 +790,13 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.pure_loads.contains(&i) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -798,14 +834,156 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
+    /// Whether instruction `i` can modify or synchronize global buffer memory
+    /// (potentially aliasing a `RawBuffer` SRV): only buffer UAV stores,
+    /// buffer atomics, and global/group UAV barriers (`dx.op.barrier` bits 2/4).
+    fn is_global_buffer_write(&self, effects: &[Effect], i: u32) -> bool {
+        if self.class(effects, i) != Effect::Writes {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                if short.starts_with("storeOutput")
+                    || short.starts_with("storePatchConstant")
+                    || short.starts_with("storeVertexOutput")
+                    || short.starts_with("storePrimitiveOutput")
+                    || short.starts_with("setMeshOutputCounts")
+                    || short.starts_with("emitIndices")
+                    || short.starts_with("emitStream")
+                    || short.starts_with("cutStream")
+                    || short.starts_with("discard")
+                    || short.starts_with("textureStore")
+                {
+                    return false;
+                }
+                if short == "barrier" {
+                    return args
+                        .get(1)
+                        .and_then(|v| self.int_k(*v))
+                        .is_none_or(|(_, m)| m & 6 != 0);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Global-buffer-only memory regions for read-only `RawBuffer` SRVs (`kind 11`),
+    /// pinning every loop header and irreducible back-edge target (`MiniVI #396` & `#401`).
+    fn srv_memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let block_write: Vec<Option<usize>> = (0..n)
+            .map(|b| {
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.is_global_buffer_write(effects, i))
+                    .map(|&i| n + i as usize)
+            })
+            .collect();
+        let has_writes = tree.order.iter().any(|&b| block_write[b].is_some());
+        let mut entry = vec![0usize; n];
+        let mut exit = vec![None; n];
+        let mut pinned = vec![false; n];
+        let mut has_loops = false;
+        for &b in &tree.order {
+            if b != 0
+                && tree.preds[b]
+                    .iter()
+                    .any(|&p| dominates(&tree.idom, b, p) || tree.number[b] <= tree.number[p])
+            {
+                pinned[b] = true;
+                entry[b] = b;
+                has_loops = true;
+            }
+        }
+        if !has_writes && !has_loops {
+            return entry;
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &tree.order {
+                let new_entry = if b == 0 || pinned[b] {
+                    entry[b]
+                } else {
+                    let mut agreed = None;
+                    let mut conflict = false;
+                    for &p in &tree.preds[b] {
+                        let Some(r) = exit[p] else {
+                            continue;
+                        };
+                        match agreed {
+                            None => agreed = Some(r),
+                            Some(prev) if prev == r => {}
+                            Some(_) => {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                    }
+                    if conflict {
+                        pinned[b] = true;
+                        b
+                    } else {
+                        agreed.unwrap_or(b)
+                    }
+                };
+                if new_entry != entry[b] {
+                    entry[b] = new_entry;
+                    changed = true;
+                }
+                let new_exit = Some(block_write[b].unwrap_or(entry[b]));
+                if new_exit != exit[b] {
+                    exit[b] = new_exit;
+                    changed = true;
+                }
+            }
+        }
+        entry
+    }
+
+    /// Returns a CSE key for read-only `RawBuffer` SRV loads (`kind == 11`)
+    /// scoped by the current global-buffer `region`.
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then(|| Key::BufferRead(region, *f, args.clone()))
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`DOM_LOADS`]: one walk
+    /// over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let regions = (passes & DOM_LOADS != 0).then(|| self.srv_memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -888,6 +1066,7 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
@@ -943,10 +1122,14 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
-                if passes & REUSE != 0
-                    && class == Effect::Pure
-                    && let Some(key) = self.key(i)
-                {
+                let across = if passes & REUSE != 0 && class == Effect::Pure {
+                    self.key(i)
+                } else if regions.is_some() && class == Effect::Reads {
+                    self.raw_srv_key(i, region)
+                } else {
+                    None
+                };
+                if let Some(key) = across {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -969,6 +1152,9 @@ impl Module {
                     read.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
+                    if self.is_global_buffer_write(&effects, i) {
+                        region = self.blocks.len() + i as usize;
+                    }
                     read.clear();
                 }
                 kept.push(i);
@@ -1049,7 +1235,9 @@ impl Module {
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+            Op::Call(f, _) => {
+                effects[*f as usize] == Effect::Writes && !self.pure_loads.contains(&i)
+            }
             _ => false,
         }
     }
@@ -2404,5 +2592,93 @@ mod tests {
             cur = p;
         }
         assert_eq!(m.bounded(cur, 12), None);
+    }
+
+    #[test]
+    fn polling_loop_backedge_never_merges_srv_load_with_pre_loop_or_across_iterations() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let f32t = m.float();
+        let void = m.void();
+        let p_i8 = m.ptr(i8t);
+        let hty = m.ty(TypeDef::Struct(Some("dx.types.Handle".into()), vec![p_i8]));
+        let pty = m.ty(TypeDef::Struct(
+            Some("dx.types.ResourceProperties".into()),
+            vec![i32t, i32t],
+        ));
+        let res_ret = m.ty(TypeDef::Struct(
+            Some("dx.types.ResRet.i32".into()),
+            vec![i32t, i32t, i32t, i32t, i32t],
+        ));
+        let create_ty = m.func_ty(hty, vec![i32t, hty]);
+        let create = m.function(
+            "dx.op.createHandleForLib.dx.types.Handle",
+            create_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let annotate_ty = m.func_ty(hty, vec![i32t, hty, pty]);
+        let annotate = m.function(
+            "dx.op.annotateHandle",
+            annotate_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let load_ty = m.func_ty(res_ret, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+        let load = m.function(
+            "dx.op.rawBufferLoad.i32",
+            load_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let store_ty = m.func_ty(void, vec![i32t, hty, i32t, i32t, i32t, f32t, f32t, f32t, f32t, i8t]);
+        let tex_store = m.function(
+            "dx.op.textureStore.f32",
+            store_ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
+        let c11 = m.i32(11);
+        let zero = m.i32(0);
+        let props = m.aggregate(pty, &[c11, zero]);
+        let b0 = m.new_block();
+        let iu = m.undef(i32t);
+        let uh = m.undef(hty);
+        let mask_1 = m.i8(1);
+        let align = m.i32(4);
+        let c217 = m.i32(217);
+        let c216 = m.i32(216);
+        let c139 = m.i32(139);
+        let c67 = m.i32(67);
+        let raw_h = m.call(b0, create, vec![c217, uh]);
+        let h = m.call(b0, annotate, vec![c216, raw_h, props]);
+        let pre_load = m.call(b0, load, vec![c139, h, zero, iu, mask_1, align]);
+        let pre_val = m.extract(b0, pre_load, 0);
+        let pre_zero = m.cmp(b0, pred::EQ, pre_val, zero);
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        m.terminate(b0, Term::CondBr(pre_zero, hdr, exit));
+
+        let poll_load = m.call(hdr, load, vec![c139, h, zero, iu, mask_1, align]);
+        let poll_val = m.extract(hdr, poll_load, 0);
+        let still_zero = m.cmp(hdr, pred::EQ, poll_val, zero);
+        m.terminate(hdr, Term::CondBr(still_zero, hdr, exit));
+
+        let phi = m.phi(exit, i32t);
+        m.set_phi(phi, vec![(pre_val, b0), (poll_val, hdr)]);
+        let phi_f = m.cast(exit, Cast::SiToFp, phi, f32t);
+        m.call(
+            exit,
+            tex_store,
+            vec![c67, uh, zero, zero, iu, phi_f, phi_f, phi_f, phi_f, mask_1],
+        );
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(REUSE | LOADS | DOM_LOADS);
+        assert!(
+            matches!(poll_load, V::Inst(id) if m.blocks[hdr].body.contains(&id)),
+            "polling loop header must retain its SRV load across backedge"
+        );
     }
 }

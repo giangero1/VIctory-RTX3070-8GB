@@ -823,7 +823,7 @@ struct Physical {
     views: BTreeMap<usize, (usize, Slice)>,
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
-    holes: HashMap<usize, usize>,
+    holes: BTreeMap<usize, usize>,
 }
 
 impl Physical {
@@ -1242,6 +1242,54 @@ fn physical_section(size: usize) -> (HANDLE, Option<std::fs::File>) {
     (handle, None)
 }
 
+/// Allocations of at most this many pages stay in one section: the 32-bit
+/// graphics heap (185 MiB) stays contiguous for address arrangement.
+const ONE_SECTION: usize = 256 * MIB / PAGE;
+
+/// Maximum pages per section for allocations larger than [`ONE_SECTION`]
+/// (`VICTORY_SECTION_MB`, default `64`; `0` disables splitting).
+fn section_pages_most() -> usize {
+    static MOST: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_SECTION_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .saturating_mul(MIB / PAGE)
+    });
+    *MOST
+}
+
+fn section_lengths(n: usize, whole: bool, most: usize) -> Vec<usize> {
+    if whole || most == 0 || n <= most {
+        return vec![n];
+    }
+    let mut lengths = vec![most; n / most];
+    if !n.is_multiple_of(most) {
+        lengths.push(n % most);
+    }
+    lengths
+}
+
+fn make_sections(n: usize) -> Option<Vec<(HANDLE, usize, Option<std::fs::File>)>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, SetLastError};
+    let mut made: Vec<(HANDLE, usize, Option<std::fs::File>)> = Vec::new();
+    for pages in section_lengths(n, on_wine() || n <= ONE_SECTION, section_pages_most()) {
+        let (handle, backing) = physical_section(pages * PAGE);
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            for (h, _, _) in made {
+                // SAFETY: created above and closing before returning failure.
+                unsafe { CloseHandle(h) };
+            }
+            // SAFETY: preserve original CreateFileMapping last error.
+            unsafe { SetLastError(error.raw_os_error().unwrap_or(0) as u32) };
+            return None;
+        }
+        made.push((handle, pages, backing));
+    }
+    Some(made)
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1256,36 +1304,55 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let (handle, backing) = physical_section(size);
-    if handle.is_null() {
+    if n > (PAGE_LIMIT - FIRST_PAGE) / FRAMES {
+        refused_said(
+            "page-numbers",
+            format_args!("XMemAllocatePhysicalPages: no run of {n} free page numbers within the title's 21 bits"),
+        );
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    }
+    let Some(sections) = make_sections(n) else {
         let error = std::io::Error::last_os_error();
         refused("pages");
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
+    };
+    if sections.len() > 1 {
+        tracing::info!(
+            mb = size / MIB,
+            sections = sections.len(),
+            "title pages split across sections to bound per-section view list (VICTORY_SECTION_MB)"
+        );
     }
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
+        sections = sections.len(),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine() || backing.is_some());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-        backing,
-    });
+    let sections: Vec<Arc<Section>> = sections
+        .into_iter()
+        .map(|(handle, sec_pages, backing)| {
+            // For the GPU side's in-place census: only a committed section can be
+            // opened as a host heap.
+            victory_gpu::title_memory_section(handle as usize, (sec_pages * PAGE) as u64, on_wine() || backing.is_some());
+            Arc::new(Section {
+                handle,
+                pages: sec_pages,
+                window: std::sync::OnceLock::new(),
+                committed: (0..sec_pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+                backing,
+            })
+        })
+        .collect();
     TITLE_PAGES.fetch_add(n, Ordering::Relaxed);
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
-        // The title keeps 21 bits of a number (`FRAMES`): none is handed out
-        // that it cannot keep. The section goes with `section`.
         refused_said(
             "page-numbers",
             format_args!("XMemAllocatePhysicalPages: no run of {n} free page numbers within the title's 21 bits"),
@@ -1294,12 +1361,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     };
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    for (k, slice) in sections
+        .iter()
+        .flat_map(|section| (0..section.pages).map(|index| Slice { section: section.clone(), index }))
+        .enumerate()
+    {
+        table.pages.insert(first + k * FRAMES, slice);
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -1881,7 +1948,27 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
                 })
             })
             .count();
-        if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
+        let run_base = base + i * PAGE;
+        let run_len = run * PAGE;
+        let lazy_who = lazy.then_some(Soft::NotedPool);
+        if run > 1 {
+            one_placeholder(&mut physical, run_base, run_len);
+            let mapped = place_as(&mut physical, run_base, run_len, first.clone(), lazy_who, true)
+                || (coalesce_placeholders(&mut physical, run_base, run_len)
+                    && place_as(&mut physical, run_base, run_len, first, lazy_who, true));
+            if !mapped {
+                for k in 0..run {
+                    let Some(slice) = slices[i + k].clone() else {
+                        refused("map");
+                        return std::ptr::null_mut();
+                    };
+                    if !place(&mut physical, run_base + k * PAGE, PAGE, slice, lazy_who) {
+                        refused("map");
+                        return std::ptr::null_mut();
+                    }
+                }
+            }
+        } else if !place(&mut physical, run_base, run_len, first, lazy_who) {
             refused("map");
             return std::ptr::null_mut();
         }
@@ -2074,9 +2161,95 @@ fn one_placeholder(physical: &mut Physical, base: usize, len: usize) -> bool {
         VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
     }) != 0;
     if joined {
-        for part in parts {
-            physical.holes.remove(&part);
+        clear_holes(physical, base, len);
+        physical.holes.insert(base, len);
+    }
+    joined
+}
+
+fn clear_holes(physical: &mut Physical, base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = base.saturating_add(len);
+    let first = physical
+        .holes
+        .range(..=base)
+        .next_back()
+        .filter(|&(&at, &size)| at.saturating_add(size) > base)
+        .map(|(&at, _)| at);
+    let hit: Vec<usize> = first
+        .into_iter()
+        .chain(physical.holes.range(base.saturating_add(1)..end).map(|(&at, _)| at))
+        .collect();
+    for at in hit {
+        physical.holes.remove(&at);
+    }
+}
+
+fn coalesce_placeholders(physical: &mut Physical, base: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::VirtualQuery;
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+    if len == 0 {
+        return false;
+    }
+    if one_placeholder(physical, base, len) {
+        return true;
+    }
+    let Some(end) = base.checked_add(len) else {
+        return false;
+    };
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    let mut at = base;
+    while at < end {
+        // SAFETY: plain output buffer.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out pointer.
+        let n = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+        if n == 0 || info.State != MEM_RESERVE || info.RegionSize == 0 {
+            return false;
         }
+        let region_start = info.AllocationBase as usize;
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if region_end <= at {
+            return false;
+        }
+        regions.push((region_start, region_end));
+        at = region_end;
+    }
+    let Some(&(first_start, first_end)) = regions.first() else {
+        return false;
+    };
+    if regions.len() == 1 {
+        if first_start == base && first_end == end {
+            clear_holes(physical, base, len);
+            physical.holes.insert(base, len);
+            return true;
+        }
+        clear_holes(physical, first_start, first_end - first_start);
+        split(base, len);
+        if one_placeholder_there(base, len) {
+            clear_holes(physical, base, len);
+            physical.holes.insert(base, len);
+            return true;
+        }
+        return false;
+    }
+    if first_start < base {
+        clear_holes(physical, first_start, first_end - first_start);
+        split(base, first_end - base);
+    }
+    let &(last_start, last_end) = regions.last().expect("regions.len() >= 2");
+    if last_end > end {
+        clear_holes(physical, last_start, last_end - last_start);
+        split(last_start, end - last_start);
+    }
+    // SAFETY: acts only on adjacent MEM_RESERVE placeholders verified above.
+    let joined = counted(Call::Split, || unsafe {
+        VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+    }) != 0;
+    if joined {
+        clear_holes(physical, base, len);
         physical.holes.insert(base, len);
     }
     joined
@@ -2409,7 +2582,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
-                physical.holes.remove(&op.at);
+                clear_holes(physical, op.at, PAGE);
                 if unlazy(op.at) {
                     // Only in our books: its own placeholder is there.
                     count(Soft::Gone, 1);
@@ -2430,7 +2603,11 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         if op.had {
             continue;
         }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
+        let exact = physical.holes.get(&op.at) == Some(&PAGE);
+        if exact || op.slice.is_some() {
+            clear_holes(physical, op.at, PAGE);
+        }
+        op.own = exact && lean();
         if op.slice.is_some() && !op.own {
             // Cut out of a larger placeholder here, not side by side: a
             // thread that maps a piece while others cut the same one can
@@ -2587,9 +2764,16 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 
 /// [`map`]; `quiet`: a failure is not said (the caller tries another way).
 fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet: bool) -> bool {
-    let own = physical.holes.remove(&base) == Some(len) && lean();
+    let exact = physical.holes.get(&base) == Some(&len);
+    if exact {
+        clear_holes(physical, base, len);
+    }
+    let own = exact && lean();
     if !show_as(base, len, &slice, own, quiet) {
         return false;
+    }
+    if !exact {
+        clear_holes(physical, base, len);
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
@@ -2763,6 +2947,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             // stays lazy.
             count(Soft::Gone, 1);
             if at >= base && at + size <= end {
+                clear_holes(physical, at, size);
                 physical.holes.insert(at, size);
             }
             if at < base {
@@ -3089,6 +3274,17 @@ fn unlazy(at: usize) -> bool {
 /// `who`: whose view it is, for the counts (`None`: what stays of one that
 /// was cut).
 fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who: Option<Soft>) -> bool {
+    map_lazy_as(physical, base, len, slice, who, false)
+}
+
+fn map_lazy_as(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: Slice,
+    who: Option<Soft>,
+    quiet: bool,
+) -> bool {
     // The pages are committed now, as mapping a view commits them: the GPU
     // side reads and writes them through views of its own of the section
     // (ours, [`soft_read`]; its own, where it puts bytes in beside a guard),
@@ -3096,14 +3292,20 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // section's view, once a page ([`Section::window`]); without that view
     // (`VICTORY_SECTION_WINDOW=0`) a view of the host's, as before.
     if slice.section.window(slice.index, len / PAGE).is_none() {
-        return map(physical, base, len, slice);
+        return map_as(physical, base, len, slice, quiet);
     }
-    let own = physical.holes.remove(&base) == Some(len);
+    let own = if physical.holes.get(&base) == Some(&len) {
+        clear_holes(physical, base, len);
+        true
+    } else {
+        false
+    };
     if !own {
         split(base, len);
         if !one_placeholder_there(base, len) {
-            return map(physical, base, len, slice);
+            return map_as(physical, base, len, slice, quiet);
         }
+        clear_holes(physical, base, len);
     }
     // Known as in the books alone before the GPU side is told of the view:
     // a refresh that guards it in between would find a placeholder of the
@@ -3130,9 +3332,20 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
 
 /// [`map`], or [`map_lazy`] for `lazy`.
 fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: Option<Soft>) -> bool {
+    place_as(physical, base, len, slice, lazy, false)
+}
+
+fn place_as(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: Slice,
+    lazy: Option<Soft>,
+    quiet: bool,
+) -> bool {
     match lazy {
-        Some(who) => map_lazy(physical, base, len, slice, Some(who)),
-        None => map(physical, base, len, slice),
+        Some(who) => map_lazy_as(physical, base, len, slice, Some(who), quiet),
+        None => map_as(physical, base, len, slice, quiet),
     }
 }
 
@@ -3494,7 +3707,15 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if freed == 0 {
         refused("free");
     } else if let Some((start, end)) = span {
+        if !HOLDING.get() {
+            clear_holes(&mut physical(), start, end - start);
+        }
         victory_gpu::title_memory_decommitted(start, end);
+    } else if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+        && size > 0
+        && !HOLDING.get()
+    {
+        clear_holes(&mut physical(), address as usize, size);
     }
     freed
 }
@@ -4585,5 +4806,29 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn a_large_allocation_is_cut_into_sections_and_crosses_cleanly() {
+        assert_eq!(section_lengths(5, false, 2), vec![2, 2, 1]);
+        assert_eq!(section_lengths(5, true, 2), vec![5]);
+        assert_eq!(section_lengths(5, false, 0), vec![5]);
+        let most = section_pages_most();
+        if on_wine() || most == 0 {
+            return;
+        }
+        let n = ONE_SECTION + most + 3;
+        let pages = allocate(n);
+        assert!(pages.windows(2).all(|w| w[1] == w[0] + FRAMES));
+        let across = &pages[most - 2..most + 2];
+        let mut a = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        a = XMemMapPhysicalPages(a, 4, across.as_ptr());
+        assert!(!a.is_null());
+        // SAFETY: 4 pages mapped read-write.
+        unsafe { a.wrapping_byte_add(2 * PAGE).cast::<u64>().write(0x1234_5678) };
+        assert_eq!(page_bytes(across[2])[..8], 0x1234_5678u64.to_le_bytes());
+        assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 }

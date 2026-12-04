@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod census;
 pub mod opt;
@@ -230,6 +230,9 @@ pub(crate) struct Module {
     tags: HashMap<u32, Tag>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
+    /// Loads from host-immutable runtime tables (`SLOT_MEMORY` page directory)
+    /// that stay constant for the entire invocation and may CSE past stores.
+    pure_loads: HashSet<u32>,
 }
 
 impl Module {
@@ -501,6 +504,14 @@ impl Module {
             panic!("load from a non-pointer")
         };
         self.push(block, ty, Op::Load(ptr))
+    }
+    /// Marks a load instruction as pure across the entire shader invocation
+    /// (host-immutable `SLOT_MEMORY` directory reads), allowing CSE past
+    /// conditional fault stores (`MiniVI #396`).
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
+        }
     }
     /// A load the optimiser and the driver must not lift out of a wait loop.
     pub fn load_volatile(&mut self, block: usize, ptr: V) -> V {

@@ -1,8 +1,8 @@
-# VIctory-RTX3070-8GB (`v3.4` on Foxhound `v0.8.3`)
+# VIctory-RTX3070-8GB (`v3.5` on Foxhound `v0.8.3`)
 
-An experimental, community-tuned compatibility layer for **NVIDIA GeForce RTX 3070 8 GB (`Wave32`)** and **AMD Ryzen 5000 / 5800X3D** systems, rebased onto **[`readmet3xt-lab/foxhound`](https://github.com/readmet3xt-lab/foxhound) `v0.8.3`**. Combines `v3`–`v3.2` Wave64 folding, cubemap decoding, and non-blocking GameInput HID/XInput rumble with upstream **Foxhound**, **[`ProjectLeonida/mandy`](https://github.com/ProjectLeonida/mandy)**, **`VIctory-xmem`**, and **`Leila`** rendering, 8 GB VRAM/RAM stability, and frame-pacing fixes.
+An experimental, community-tuned compatibility layer for **NVIDIA GeForce RTX 3070 8 GB (`Wave32`)** and **AMD Ryzen 5000 / 5800X3D** systems, rebased onto **[`readmet3xt-lab/foxhound`](https://github.com/readmet3xt-lab/foxhound) `v0.8.3`**. Combines `v3`–`v3.4` stability, Wave64 folding, non-blocking GameInput HID rumble, and `Leila` lighting/UI fixes with **`v3.5` 8 GB VRAM headroom guards, shader optimizer fixes, windshield/hair/cloud fixes, and `Lesloo/longroad` zero-staging direct alias copies**.
 
-> *(Previous baselines are preserved at tags [`v3.3`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.3), [`v3.2`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.2), [`v3.1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.1), [`v3`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3), [`v2`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2) / [`v2-trustno1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2-trustno1), and [`v1-m12-stable`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v1-m12-stable).)*
+> *(Previous baselines are preserved at tags [`v3.4`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/tag/v3.4), [`v3.3`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.3), [`v3.2`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.2), [`v3.1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.1), [`v3`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3), [`v2`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2) / [`v2-trustno1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v2-trustno1), and [`v1-m12-stable`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v1-m12-stable).)*
 
 > [!IMPORTANT]
 > **Legal & Asset Notice (No Game Files Included)**
@@ -27,10 +27,10 @@ An experimental, community-tuned compatibility layer for **NVIDIA GeForce RTX 30
 
 ---
 
-## Benchmarks & Evolution (`v1` -> `v3.4`)
+## Benchmarks & Evolution (`v1` -> `v3.5`)
 
-Tested on **Windows 10 (`19045`)**, **AMD Ryzen 7 5800X3D**, **32 GB DDR4**, **NVIDIA GeForce RTX 3070 8 GB (`Wave32`)** after full shader & pipeline prewarming (`64,117` shaders, `88,793` pipelines):
-- **Launcher defaults (`scripts\rtx3070.ps1 -Mode Play`):** `Series S`, uncapped `-Fps 0`, `DLSS Performance` (`0.50x`, NGX `310.9.16`), FrameGen **OFF**, `VICTORY_HW_RT=0`, `VICTORY_HOST_WAVE=32`, `VICTORY_POOL_SMALL=1`, `VICTORY_TEXTURE_ROOM_PERCENT=75`, `VICTORY_D3D12_BACKGROUND=world`, `VICTORY_WAIT_RESIDENT=textures`.
+Tested on **Windows 10 (`19045`)**, **AMD Ryzen 7 5800X3D**, **32 GB DDR4**, **NVIDIA GeForce RTX 3070 8 GB (`Wave32`)** after full shader & pipeline prewarming (`v3.5`: `64,082` translated shaders, `88,795` D3D12 pipelines):
+- **Launcher defaults (`scripts\rtx3070.ps1 -Mode Play`):** `Series S`, uncapped `-Fps 0`, `DLSS Performance` (`0.50x`, NGX `310.9.16`), FrameGen **OFF**, `VICTORY_HW_RT=0`, `VICTORY_HOST_WAVE=32`, `VICTORY_FFX_RENDER_ALIGN=8` (`952x536`), `VICTORY_SWAPCHAIN_BUFFERS=3`, `VICTORY_POOL_SMALL=1`, `VICTORY_TEXTURE_ROOM_PERCENT=75`, `VICTORY_D3D12_BACKGROUND=world`, `VICTORY_WAIT_RESIDENT=textures`.
 
 | Date | Version | Prison (`Cell` / `Hall`) | Boat (Open Water) | Summary |
 | --- | --- | --- | --- | --- |
@@ -39,31 +39,40 @@ Tested on **Windows 10 (`19045`)**, **AMD Ryzen 7 5800X3D**, **32 GB DDR4**, **N
 | `2026-12-01` | [`v3`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3) | `25` / `29 FPS` | `24–26 FPS` | Foxhound rebase, `vmem_align4`, non-blocking HID rumble (`0` >100 ms boat spikes) |
 | `2026-12-01` | [`v3.1`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.1) & [`v3.2`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.2) | `25` / `29 FPS` | `24–26 FPS` | Wave64 `lightAtlas` folding, Wave-Wide Fallback (`0` dropped shaders), `CubeArray`, sunlit shadows |
 | `2026-12-02` | [`v3.3`](https://github.com/giangero1/VIctory-RTX3070-8GB/tree/v3.3) | `—` | `—` | Foxhound `v0.8.3` external Title Profile, `#367` SSE4a, `Mandy` & `VIctory-xmem` fixes |
-| `2026-12-02` | **[`v3.4`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/tag/v3.4) (Latest)** | **`22` / `29 FPS`** | **`22–25 FPS`** | `Leila` mirrors/depth/8 GB fallback/RAM trim/F4 menu, pipeline stall caps (`0` >100 ms settled) |
+| `2026-12-02` | [`v3.4`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/tag/v3.4) | `22` / `29 FPS` | `22–25 FPS` | `Leila` mirrors/depth/8 GB fallback/RAM trim/F4 menu, pipeline stall caps (`0` >100 ms settled) |
+| `2026-12-04` | **[`v3.5`](https://github.com/giangero1/VIctory-RTX3070-8GB/releases/tag/v3.5) (Latest)** | `~22` / `29 FPS` | `~22–25 FPS` | 8 GB pool/shadow margin fixes, `longroad` direct alias & kill-quads, `OMSetSampleMaskX`, `952x536` clouds fix, reflection chroma scrub |
 
 ---
 
-## Summary of `v3.3` & `v3.4` Changes
+## Summary of `v3.5` Changes
 
-### `v3.4` (`Leila` Ports + Frame-Pacing & Input Fixes)
-- **Lit Interior Mirrors (`Leila 0025`, `victory-gpu/src/mirror.rs`):** Illuminates interior mirrors via `ambient::around()` and precompiles the `MIRROR` shader in `shader_sources::forms()` (`VICTORY_MIRROR_AMBIENT=0` disables).
-- **Reflection / Ambient Depth & Ray-Miss Fixes (`Leila 0021 & 0023`):** Enforces valid `DEPTH_READ | SHADER_RESOURCE` transitions and skips noisy opaque/alpha ray-miss dispatches (`VICTORY_RAYMISS_KEEP=1` restores them).
-- **8 GB Neutral Texture Fallback (`Leila 0022`):** Uses gray neutral descriptors instead of null views on slot fallback (`0` host texture allocation failures).
-- **Zero-Stutter Pipeline & RAM-Trim Budgets (`rtx3070.ps1`):** Sets `VICTORY_PIPELINE_WAIT_ALL=0`, `VICTORY_PIPELINE_WAIT_MS=100`, `VICTORY_SCREEN_WAIT_MS=500`, `VICTORY_COMPUTE_WAIT_MS=150`, and `VICTORY_TRIM_BELOW_MB=2048` (`Leila 0012` gentle trimmer), preventing multi-second pipeline freezes and premature working-set purges on 32 GB systems.
-- **HID Pad Compatibility (`gameinput/hid.rs`):** Preserves non-blocking DualSense/DS4/XInput rumble (`RumbleMailbox` + dedicated `write_handle`) alongside read-only third-party PS4-layout USB HID pads (`0C12:0E15`, `is_gamepad_collection`).
-- **Opt-In F4 Mod Menu & JSON Saves (`Leila 0016–0019`):** Off in stock `Play.cmd`; pass `-ModMenu -SaveCapture` (or run `Play-ModMenu.cmd`) to enable `VICTORY_LEILA_MENU=1` and `VICTORY_SAVE_CAPTURE`.
+### 8 GB VRAM, Memory & Scheduling
+- **8 GB Card Margin & Spares (`Foxhound #458`, `MiniVI #322`, `pool.rs`, `resource.rs`, `shadow.rs`, `streamline.rs`):** Excludes PC-RAM fallback allocations from card-byte accounting, drops empty pool spares cleanly under 92%+ VRAM pressure, and tightens 8 GB `short_at` headroom.
+- **Swapchain, Barriers & Queue Waits (`MiniVI #414`, `#415`, `#417`, `#418`, `ReVIctory #26`):** Triple-buffered swapchain (`VICTORY_SWAPCHAIN_BUFFERS=3`), blocked Alt+Enter exclusive fullscreen transitions, split/joined part waits (`behind.rs`, `host/rec.rs`, `name_gate.rs`), `VICTORY_SECTION_MB=64` XMem pools, core registration updates, and `watch.rs` open/protect race fix (`Foxhound #457`).
+- **Zero-Staging Direct Alias Copies (`Lesloo/longroad` `bd444625`/`d086e66a`, `texture.rs`):** Default-on `VICTORY_ALIAS_DIRECT` copies `R32_UINT`/`R32_SINT` <-> `R9G9B9E5` aliases directly via `CopyTextureRegion`, eliminating temporary VRAM staging buffers and extra barriers.
 
-### `v3.3` (Foxhound `v0.8.3` Rebase + Community PRs)
-- **Foxhound `v0.8.3`:** External Title Profile loading (`VICTORY_TITLE_PROFILE_DIR` wired via launcher scripts), persistent Sony HID slot ownership (`#420`), HID queue draining (`#421`), ultrawide scaling (`#422`), and in-place immediate SSE4a stub patching (`#367` Part 1).
-- **`ProjectLeonida/mandy` (`#2893`, `#2929`, `#2847`, `#2688`, `#2860`–`#2862`):** LDS-tiled ambient gather, `StorePipeline` stream guard, `VICTORY_D3D12_BACKGROUND=world`, double-buffered Wave64 loop exchange banks, immediate sampler caching, `Module::bounded()`, and root-header bounds safety.
-- **`VIctory-xmem` (`VICTORY_QUAD_GUARD`):** Guards pixel quad reads from inactive lanes.
+### Visual, Shader Compiler & Pipeline Fixes
+- **FFX / Cloud Alignment (`MiniVI #332`, `streamline/plan.rs`, `apps/victory/src/run.rs`):** `VICTORY_FFX_RENDER_ALIGN=8` aligns Series S DLSS Performance internal resolution (`952x536`) so volumetric cloud passes execute cleanly.
+- **Whole-Quad Kills (`Lesloo/longroad` `84f08fb8`, `ir.rs`, `emit/mod.rs`, `lower.rs`):** Default-on `VICTORY_KILL_QUADS` keeps helper lanes alive until pixel export on `Wave32`, eliminating wireframe triangle seams on vehicle windshields.
+- **Sample-Mask LOD Fading & Head Blend Shapes (`MiniVI #419`, `#381`, `draw.rs`, `pipeline.rs`, `make.rs`, `emit/*`):** Plumbs `OMSetSampleMaskX` via `USER_PIXEL_MASK`, exempts `FACE_PROGRAMS` from unnecessary LDS bounds checks (`VICTORY_LDS_BOUNDS_EXEMPT`), and keys head blend-shape variants accurately.
+- **Reflection Fireflies & Neutral Stand-Ins (`MiniVI #401`, `#402`, `#420`, `shader_sources.rs`, `descriptor/host.rs`, `xboxbvh.rs`, `opt.rs`):** Enables ambient reflection clamping (`#define CLEAN`) and chromatic spike scrubbing (`#define CHROMA_SCRUB`), stubs BVH calls when HW RT is off (`VICTORY_BVH_STUB`), fixes polling-loop backedge loads (`DOM_LOADS=128`), keeps `0x7f` neutral gray stand-ins by default (`VICTORY_STANDIN_STRICT=1` opts into `#420` strict pruning), and provides opt-in `VICTORY_NAN_SCRUB`.
 
 <details>
-<summary><b>Archived `v3.2`, `v3.1`, and `v3` Changes</b></summary>
+<summary><b>Archived `v3`–`v3.4` Changes</b></summary>
 
-- **`v3.2` (`e9d580de`):** `VICTORY_WAVE_WIDE_FALLBACK` + `WIDE_SKIP_DEFAULT` (`0` dropped shaders), `TextureCubeArray` decoding (`cube_array.rs`), `VICTORY_HDR_CLAMP` + `VICTORY_COMPOSE_NAN`, `VICTORY_NEUTRAL_ALL_KINDS`, deferred texture flip pinning, sunlit shadows (`VICTORY_SHADOW_RAYS_LIT=1` + `VICTORY_BVH_MISS=1`), and `-Dlss performance` default.
-- **`v3.1` (`a0f6abf6`):** Wave64 exact folding (`lightAtlas`), `PS_IntegrateEnvBRDF` constant-trip exemption, `textureStore.i32`, stencil `textureGather.i32` (`fxceless #1519`), `readfirstlane` fix (`#1518`), and X-only mesh indirect-dispatch fix (`foxhound #257`).
-- **`v3` (`7055988d`):** Async `RumbleMailbox` + dedicated HID `write_handle`, restored GPU helper priority (`VICTORY_HELPER_PRIORITY=1`), `vmem_align4`, lock-free/split fast paths, and opt-in `VICTORY_STALL_MS=0`.
+### `v3.4` (`Leila` Ports + Frame-Pacing & Input Fixes)
+- **Lit Interior Mirrors (`Leila 0025`):** Illuminates interior mirrors via `ambient::around()` and precompiles `MIRROR` in `shader_sources::forms()` (`VICTORY_MIRROR_AMBIENT=0` disables).
+- **Reflection / Ambient Depth & Ray-Miss Fixes (`Leila 0021 & 0023`):** Enforces `DEPTH_READ | SHADER_RESOURCE` transitions and skips noisy opaque/alpha ray-miss dispatches (`VICTORY_RAYMISS_KEEP=1` restores them).
+- **8 GB Neutral Texture Fallback (`Leila 0022`) & Zero-Stutter Caps:** Gray neutral fallback descriptors (`0` host allocation failures), `VICTORY_PIPELINE_WAIT_ALL=0`, `VICTORY_PIPELINE_WAIT_MS=100`, `VICTORY_SCREEN_WAIT_MS=500`, `VICTORY_COMPUTE_WAIT_MS=150`, and `VICTORY_TRIM_BELOW_MB=2048` (`Leila 0012` gentle trimmer).
+- **HID Pad Compatibility & Opt-In Mod Menu:** Non-blocking DualSense/DS4/XInput rumble (`RumbleMailbox` + `write_handle`), read-only third-party PS4 HID pads (`0C12:0E15`), and opt-in `-ModMenu -SaveCapture` (`Leila 0016–0019`).
+
+### `v3.3` (Foxhound `v0.8.3` Rebase + Community PRs)
+- External Title Profile (`VICTORY_TITLE_PROFILE_DIR`), persistent Sony HID slot ownership (`#420`), HID queue draining (`#421`), ultrawide scaling (`#422`), in-place SSE4a stub patching (`#367` Part 1), `Mandy` (`#2893`, `#2929`, `#2847`, `#2688`, `#2860`–`#2862`), and `VIctory-xmem` (`VICTORY_QUAD_GUARD`).
+
+### `v3.2`, `v3.1`, and `v3`
+- **`v3.2` (`e9d580de`):** `VICTORY_WAVE_WIDE_FALLBACK` + `WIDE_SKIP_DEFAULT` (`0` dropped shaders), `TextureCubeArray`, `VICTORY_HDR_CLAMP`, `VICTORY_COMPOSE_NAN`, `VICTORY_NEUTRAL_ALL_KINDS`, sunlit shadows (`VICTORY_SHADOW_RAYS_LIT=1` + `VICTORY_BVH_MISS=1`), and `-Dlss performance` default.
+- **`v3.1` (`a0f6abf6`):** Wave64 exact folding (`lightAtlas`), `PS_IntegrateEnvBRDF` loop cap exemption, `textureStore.i32`, stencil `textureGather.i32` (`fxceless #1519`), `readfirstlane` fix (`#1518`), and X-only mesh indirect-dispatch fix (`foxhound #257`).
+- **`v3` (`7055988d`):** Async `RumbleMailbox`, `VICTORY_HELPER_PRIORITY=1`, `vmem_align4`, lock-free/split fast paths, and opt-in `VICTORY_STALL_MS=0`.
 
 </details>
 
@@ -94,15 +103,18 @@ cargo build --release --locked -p victory
 ```
 
 <details>
-<summary><b>Key `v3.4` Switches & Upstream Documentation</b></summary>
+<summary><b>Key `v3.5` Switches & Upstream Documentation</b></summary>
 
 | Switch | `rtx3070.ps1` Default | Purpose |
 | --- | --- | --- |
 | `VICTORY_TITLE_PROFILE_DIR` | `run-foxhound\profile` (if present) | External title profile folder (`profile.toml` + `bcpack-tables.dat`) |
+| `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | Scene-matched diffuse & specular reflection stand-ins (`CLEAN` + `CHROMA_SCRUB` active) |
+| `VICTORY_FFX_RENDER_ALIGN` | `8` | 8px render-size alignment (`952x536` on Series S DLSS Perf for clouds) |
+| `VICTORY_SWAPCHAIN_BUFFERS`, `VICTORY_SECTION_MB` | `3`, `64` | Triple-buffered swapchain (`#414`) & 64 MiB XMem virtual sections (`#418`) |
+| `VICTORY_CARD_AWAKE`, `VICTORY_ALIAS_DIRECT`, `VICTORY_KILL_QUADS` | `0`, `1` (code), `1` (code) | Idle awake pool guard, zero-staging direct alias copies, whole-quad windshield fix |
 | `VICTORY_PIPELINE_WAIT_ALL`, `VICTORY_SCREEN_WAIT_MS`, `VICTORY_COMPUTE_WAIT_MS` | `0`, `500`, `150` | Caps per-frame synchronous waits on uncached pipelines |
 | `VICTORY_PIPELINE_WORKERS`, `VICTORY_PIPELINE_WAIT_MS` | `8`, `100` | Background pipeline workers & draw wait budget |
-| `VICTORY_MIRROR_AMBIENT` | `1` (in code) | Ambient lighting pass for interior mirrors (`0`: off) |
-| `VICTORY_RAYMISS_KEEP` | `0` | `1`: keep reflection ray-miss dispatches on opaque/alpha layers |
+| `VICTORY_STANDIN_STRICT`, `VICTORY_NAN_SCRUB` | `0` (code), `0` (code) | Opt-in strict `#420` format stand-in pruning & shader NaN scrub (`0`/`1`/`2`) |
 | `VICTORY_TRIM_BELOW_MB`, `VICTORY_TRIM_GENTLE` | `2048`, `1` | Gentle working-set trim below MiB free RAM (`0` disables) |
 | `VICTORY_LEILA_MENU`, `VICTORY_SAVE_CAPTURE` | off (`-ModMenu -SaveCapture`) | Opt-in F4 mod menu (`1`) & portable JSON save directory |
 | `VICTORY_STALL_MS` | `0` | Set e.g. `140` to log stalled thread stack dumps |
@@ -115,6 +127,12 @@ cargo build --release --locked -p victory
 ---
 
 ## Credits (`GPL-3.0-or-later`)
+
+### `v3.5` Community Contributions
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)**: `PR #457` (`watch.rs` open/protect race fix) & `PR #458` (8 GB card pool spares & headroom).
+- **[Androtim/MiniVI](https://github.com/Androtim/MiniVI)**: `PR #322`, `#332`, `#381`, `#401`, `#402`, `#414`, `#415`, `#417`, `#418`, `#419`, and `#420` (plus **HUAXIANs/VIctory-RTX** ambient clean/chroma scrub & BVH stub).
+- **[Lesloo/longroad](https://github.com/Lesloo/longroad)**: `VICTORY_ALIAS_DIRECT` (`bd444625`, `d086e66a`) and `VICTORY_KILL_QUADS` (`84f08fb8`).
+- **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: `PR #26` descriptor tracking update.
 
 ### `v3.3` & `v3.4` Upstream Contributors
 - **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** (`v0.8.3`): External Title Profile system (`victory-profile`), `PR #420` (`Yoshi-233`), `PR #421` & `#422` (`retroiffy`), and `PR #367` Part 1 (`HDFreitas`).
